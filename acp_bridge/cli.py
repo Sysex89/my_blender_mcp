@@ -1,0 +1,135 @@
+from __future__ import annotations
+
+import argparse
+import os
+import secrets
+import shlex
+import threading
+import time
+import webbrowser
+from pathlib import Path
+
+import uvicorn
+
+from mcp_server.config import ServerConfig
+
+from .session import BlenderACPSessionManager
+from .web_ui import create_sidecar_app
+
+DEFAULT_AGENT_CMD = "agy acp --stdio"
+
+
+def _parse_args(argv: list[str] | None = None) -> argparse.Namespace:
+    parser = argparse.ArgumentParser(
+        prog="blender-mcp-acp",
+        description="Local ACP Client Sidecar UI hosting an ACP agent (default: agy) connected to Blender.",
+    )
+    parser.add_argument(
+        "--agent-cmd",
+        type=str,
+        default=os.environ.get("BLENDER_MCP_ACP_AGENT_CMD", DEFAULT_AGENT_CMD),
+        help="ACP agent command to spawn (default: 'agy acp --stdio').",
+    )
+    parser.add_argument("--host", type=str, default="127.0.0.1", help="Sidecar bind host (default: 127.0.0.1).")
+    parser.add_argument("--port", type=int, default=8775, help="Sidecar bind port (default: 8775).")
+    parser.add_argument(
+        "--token",
+        type=str,
+        default=None,
+        help="Explicit bearer token (default: random per-launch token).",
+    )
+    parser.add_argument(
+        "--cwd",
+        type=Path,
+        default=Path.cwd(),
+        help="Working directory passed to ACP session/new.",
+    )
+    parser.add_argument(
+        "--ipc-endpoint",
+        type=str,
+        default="auto",
+        help="Blender IPC endpoint (auto, unix://..., tcp://..., or discovery .json path).",
+    )
+    parser.add_argument(
+        "--headless-blender-bin",
+        type=Path,
+        default=None,
+        help="Optional Blender binary to auto-spawn headlessly if no GUI Blender is running.",
+    )
+    parser.add_argument(
+        "--workspace-root",
+        dest="workspace_roots",
+        action="append",
+        type=Path,
+        default=None,
+        help="Allowed workspace root for io.transfer (repeatable).",
+    )
+    parser.add_argument(
+        "--read-only",
+        action="store_true",
+        default=False,
+        help="Run the injected Blender MCP server in read-only mode.",
+    )
+    parser.add_argument(
+        "--no-auto-approve-readonly",
+        dest="auto_approve_readonly",
+        action="store_false",
+        default=True,
+        help="Prompt for permission even on read-only Blender inspection tools.",
+    )
+    parser.add_argument(
+        "--no-browser",
+        action="store_true",
+        default=False,
+        help="Do not automatically open the sidecar URL in the default browser.",
+    )
+    return parser.parse_args(argv)
+
+
+def main(argv: list[str] | None = None) -> int:
+    args = _parse_args(argv)
+    agent_cmd = shlex.split(args.agent_cmd)
+    if not agent_cmd:
+        raise SystemExit("Error: --agent-cmd must not be empty.")
+
+    cfg_overrides: dict[str, object] = {
+        "ipc_endpoint": args.ipc_endpoint,
+        "read_only": args.read_only,
+    }
+    if args.headless_blender_bin is not None:
+        cfg_overrides["headless_blender_bin"] = args.headless_blender_bin
+    if args.workspace_roots:
+        cfg_overrides["workspace_roots"] = args.workspace_roots
+
+    mcp_cfg = ServerConfig(**cfg_overrides)  # type: ignore[arg-type]
+    manager = BlenderACPSessionManager(
+        agent_cmd=agent_cmd,
+        cwd=args.cwd.resolve(),
+        mcp_config=mcp_cfg,
+        auto_approve_readonly=args.auto_approve_readonly,
+    )
+
+    token = args.token if args.token is not None else secrets.token_urlsafe(24)
+    app, bound_token = create_sidecar_app(manager, auth_token=token, manage_lifespan=True)
+    url = f"http://{args.host}:{args.port}/?token={bound_token}"
+
+    print(f"[blender-mcp-acp] Agent command : {' '.join(agent_cmd)}", flush=True)
+    print(f"[blender-mcp-acp] Blender IPC   : {args.ipc_endpoint}", flush=True)
+    print(f"[blender-mcp-acp] Sidecar URL   : {url}", flush=True)
+
+    if not args.no_browser:
+        def _open_soon() -> None:
+            time.sleep(0.6)
+            try:
+                webbrowser.open(url)
+            except Exception:
+                pass
+
+        threading.Thread(target=_open_soon, daemon=True).start()
+
+    uvicorn.run(app, host=args.host, port=args.port, log_level="warning")
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

@@ -37,6 +37,16 @@ Or auto-spawn headless Blender on demand when no GUI instance is running:
 blender-mcp --headless-blender-bin /path/to/blender --workspace-root /path/to/workspace
 ```
 
+## ACP Sidecar UI (Host `agy` or Any ACP Agent Alongside Blender)
+
+Launch the local ACP sidecar web UI (auto-injects `blender-mcp` into `session/new.mcpServers`, streams live Blender ambient context, renders tool calls / viewport snapshots / permission prompts, and supports per-turn Blender undo):
+
+```bash
+blender-mcp-acp --agent-cmd "agy acp --stdio"
+```
+
+You can also open it directly from Blender's 3D Viewport N-panel (`MCP` tab → **Open ACP Sidecar (agy)**).
+
 ## Running Tests
 
 ```bash
