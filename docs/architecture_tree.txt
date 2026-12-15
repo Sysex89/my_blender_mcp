@@ -1,0 +1,21 @@
+blender-mcp/
+├── mcp_server/
+│   ├── server.py              # MCP stdio/HTTP entrypoint, tool & resource registration
+│   ├── schemas/               # Pydantic v2 input/output contracts (source of truth)
+│   ├── ipc_client.py          # Framed socket client, reconnect, push event listener
+│   ├── state_cache.py         # Ambient active_context store + delta calculator
+│   ├── compact.py             # --compact response transformer & float quantizer
+│   └── skills/                # On-demand Markdown workflow playbooks
+└── blender_extension/
+    ├── blender_manifest.toml  # Blender 4.2+ / 5.x Extension manifest (zero pip deps)
+    ├── __init__.py            # Register timers, msgbus, depsgraph/undo handlers
+    ├── ipc_server.py          # Background socket thread + main-thread timer pump
+    ├── context_watcher.py     # Debounced ambient state collector & rev hasher
+    ├── transaction.py         # AgentUndoTransaction (single-turn commit/rollback)
+    ├── compat.py              # Blender 4.x / 5.x API version absorption layer
+    └── handlers/
+        ├── dispatch.py        # Static DISPATCH registry + scene.batch runner
+        ├── mesh_bmesh.py      # Pure bpy.data / bmesh geometry ops
+        ├── nodes.py           # Shader / GeoNodes graph builders
+        ├── spatial.py         # Depsgraph + world-space BVHTree verification
+        └── viewport.py        # Targeted offscreen/viewport framing capture

@@ -1,0 +1,12 @@
+{
+  "op": "scene.batch",
+  "expected_rev": 15,
+  "undo_label": "Add mounting bracket on Chassis",
+  "args": {
+    "steps": [
+      {"op": "mesh.create", "args": {"name": "Bracket", "primitive": "box", "dims": [0.08, 0.04, 0.02], "loc": [0.0, 0.0, 0.13]}},
+      {"op": "modifier.configure", "args": {"target": "$0.name", "type": "BEVEL", "width": 0.002, "segments": 3}},
+      {"op": "spatial.verify", "args": {"targets": ["$0.name", "Chassis"], "checks": ["topology", "grounding", "intersections"]}}
+    ]
+  }
+}

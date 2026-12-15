@@ -1,0 +1,9 @@
+[MCP Client] <--stdio/MCP--> [MCP Server] <--Unix Socket / 127.0.0.1 TCP--> [Add-on Socket Thread]
+                                                                                     |
+                                                                           thread-safe Queue
+                                                                                     v
+                                                                      [bpy.app.timers main-thread pump]
+                                                                                     |
+                                                                          DISPATCH[op](args)
+                                                                                     |
+                                                                      [Response Queue -> Socket Thread]

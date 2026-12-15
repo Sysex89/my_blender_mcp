@@ -1,0 +1,15 @@
+{
+  "ok": true,
+  "rev": 16,
+  "undo": "Agent: Add mounting bracket on Chassis",
+  "steps": [
+    {"name": "Bracket"},
+    {"modifier": "Bevel"},
+    {
+      "topology": {"Bracket": {"non_manifold": 0, "loose": 0, "vol": 0.0001}},
+      "grounding": {"Bracket": {"vs": "Chassis", "clearance_z": 0.0, "status": "grounded"}},
+      "intersections": []
+    }
+  ],
+  "ctx": {"rev": 16, "active": {"name": "Bracket", "dims": [0.08, 0.04, 0.02]}, "selected": ["Bracket"]}
+}

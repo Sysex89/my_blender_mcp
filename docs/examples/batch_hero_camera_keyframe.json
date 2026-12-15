@@ -1,0 +1,48 @@
+{
+  "op": "scene.batch",
+  "undo_label": "Create hero camera and keyframe push-in",
+  "args": {
+    "steps": [
+      {
+        "op": "object.manage",
+        "args": {
+          "command": {
+            "action": "create_camera",
+            "name": "HeroCam",
+            "loc": [0.0, -4.0, 1.4],
+            "look_at": [0.0, 0.0, 0.5],
+            "lens_mm": 35.0,
+            "dof_distance": 4.1,
+            "set_active": true
+          }
+        }
+      },
+      {
+        "op": "anim.keyframe",
+        "args": {
+          "command": {
+            "action": "set_keyframes",
+            "tracks": [
+              {
+                "target": "$0.name",
+                "prop": "loc",
+                "points": [
+                  {"frame": 1, "value": [0.0, -4.0, 1.4]},
+                  {"frame": 60, "value": [0.0, -2.2, 1.1]}
+                ]
+              },
+              {
+                "target": "$0.name",
+                "prop": "camera_lens_mm",
+                "points": [
+                  {"frame": 1, "value": 35.0, "interpolation": "BEZIER"},
+                  {"frame": 60, "value": 50.0, "interpolation": "BEZIER"}
+                ]
+              }
+            ]
+          }
+        }
+      }
+    ]
+  }
+}

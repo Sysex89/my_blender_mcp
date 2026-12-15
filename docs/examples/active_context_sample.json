@@ -1,0 +1,17 @@
+{
+  "rev": 15,
+  "mode": "OBJECT",
+  "active": {"name": "Chassis", "type": "MESH", "dims": [0.42, 0.28, 0.12]},
+  "selected": ["Chassis", "Lid"],
+  "selected_total": 2,
+  "collection": "Enclosure",
+  "cursor": [0.0, 0.0, 0.0],
+  "frame": 1,
+  "units": {"system": "METRIC", "scale": 1.0},
+  "view3d": {
+    "persp": "PERSP",
+    "loc": [1.85, -2.10, 1.35],
+    "target": [0.0, 0.0, 0.06],
+    "dist": 3.09
+  }
+}
