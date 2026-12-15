@@ -4,10 +4,10 @@ Audit of all **54** exported `gemini-code-*` files originally in `/home/pavlos/r
 
 - **32** core modules → moved to target package paths (`mcp_server/`, `blender_extension/`, `tests/`)
 - **6** docs & payload examples → moved to `docs/` and `docs/examples/`
-- **9** additive patch snippets + **1** partial draft → moved to `_patches/` (ready to merge)
-- **5** superseded early drafts + **1** exact byte-for-byte duplicate → moved to `_superseded/` (safe to delete once reviewed)
+- **10** additive patches & drafts → merged/absorbed into their target modules and removed
+- **6** superseded drafts & duplicate → removed
 
-All 54 files parse cleanly (0 Python syntax errors). No files were deleted during reorganization.
+All Step 2 core modules (`blender_extension/transaction.py`, `blender_extension/context_watcher.py`, `blender_extension/ipc_server.py`, `mcp_server/server.py`, `pyproject.toml`, `blender_extension/blender_manifest.toml`, `README.md`) have been implemented.
 
 ---
 
@@ -71,16 +71,8 @@ All 54 files parse cleanly (0 Python syntax errors). No files were deleted durin
 | `gemini-code-1797351715012.json` | `docs/examples/batch_bracket_response.json` | Sample compact `ToolResponse` |
 | `gemini-code-1797351738778.json` | `docs/examples/active_context_sample.json` | Sample `ActiveContext` snapshot |
 
-### Remaining Patches & Partial Drafts — `_patches/` (4 files, pending Step 2)
-
-> 6 additive patches were merged into their target modules and removed, along with all 6 files in `_superseded/`.
-
-| New Path | Target Module (Step 2) |
-|---|---|
-| `_patches/server_create_bridge.py` | `mcp_server/server.py` (`create_bridge` IPC + context push wiring) |
-| `_patches/server_skill_resources.py` | `mcp_server/server.py` (`list_skill_resources`, `read_skill_resource`) |
-| `_patches/ipc_server_headless_additions.py` | `blender_extension/ipc_server.py` (`active_client_count`, `pump_once`, atomic `_write_private_json`) |
-| `_patches/transaction_draft.py` | `blender_extension/transaction.py` (early `AgentUndoTransaction` draft; needs `rollback_on_error`, `window_override`, `handle_history_undo`) |
+### Remaining Patches & Partial Drafts
+All 10 patches/drafts from `_patches/` have been merged/absorbed into their target modules, and `_patches/` + `_superseded/` have been removed.
 
 ---
 
@@ -94,19 +86,19 @@ All 54 files parse cleanly (0 Python syntax errors). No files were deleted durin
 
 ### Drift & Fixes Status
 1. **[FIXED]** `SceneInspectArgs.scope` in `mcp_server/schemas/scene.py` updated with `node_catalog`, `armature_detail`, `animation_detail`, and `blend_audit`.
-2. **[FIXED]** `dispatch_tool_call` in `mcp_server/registry.py` wired to `build_tool_result` so `viewport.capture` emits an `ImageContent` block.
-3. **[PENDING Step 2]** `AgentUndoTransaction` (`_patches/transaction_draft.py`) needs `rollback_on_error: bool = True`, plus `window_override` and `handle_history_undo` when creating `blender_extension/transaction.py`.
+2. **[FIXED]** `dispatch_tool_call` in `mcp_server/registry.py` wired to `build_tool_result` (multimodal `ImageContent`), strips wire `id` before `ToolResponse` validation, and enforces server policies (`read_only`, `require_expected_rev`, `max_batch_steps`, `workspace_roots`, `dry_run_validate`, `audit_log`).
+3. **[FIXED]** `blender_extension/transaction.py` implements `AgentUndoTransaction(label, rollback_on_error=True)`, `window_override`, and `handle_history_undo`.
 
 ---
 
-## 3. Missing Files Required for a Runnable Repo
+## 3. Core Modules Completed in Step 2
 
-| Missing File | Purpose & Required Interface |
+| File | Status |
 |---|---|
-| `pyproject.toml` | Package metadata, Python ≥3.11, deps (`mcp`, `pydantic>=2`, `pydantic-settings`, `pyyaml`, `pytest`), CLI entrypoint |
-| `blender_extension/blender_manifest.toml` | Blender 4.2+ / 5.x Extension manifest (zero pip deps) |
-| `mcp_server/server.py` | Full MCP stdio/HTTP entrypoint assembling `TOOL_SPECS`, `create_bridge`, `build_mcp_tools`, `dispatch_tool_call`, `blender://context/active` resource, and skill resources |
-| `blender_extension/ipc_server.py` | Background socket server (Unix/TCP framed JSON, discovery JSON, auth token) + `bpy.app.timers` main-thread pump, `broadcast_ctx_changed`, `active_client_count`, `pump_once`, `endpoint_info` |
-| `blender_extension/context_watcher.py` | `ContextWatcher(on_change, max_selected)` tracking `rev`, `active_context` snapshot, msgbus/depsgraph/undo hooks |
-| `blender_extension/transaction.py` | Full `AgentUndoTransaction(label, rollback_on_error=True)`, `window_override(...)` context manager, `handle_history_undo(args)` |
-| `README.md` / `.gitignore` | Setup, installation, and repo hygiene |
+| `pyproject.toml` | Implemented |
+| `blender_extension/blender_manifest.toml` | Implemented |
+| `mcp_server/server.py` | Implemented |
+| `blender_extension/ipc_server.py` | Implemented |
+| `blender_extension/context_watcher.py` | Implemented |
+| `blender_extension/transaction.py` | Implemented |
+| `README.md` / `.gitignore` | Implemented |

@@ -1,0 +1,18 @@
+schema_version = "1.0.0"
+
+id = "blender_mcp_core"
+version = "0.1.0"
+name = "Blender MCP Core"
+tagline = "Transactional local IPC bridge for the Blender MCP server"
+maintainer = "Blender MCP Maintainers"
+type = "add-on"
+
+blender_version_min = "4.2.0"
+
+license = [
+  "SPDX:GPL-3.0-or-later",
+]
+
+[permissions]
+network = "Listens on a local Unix socket or loopback TCP (127.0.0.1) for the MCP server."
+files = "Supports sandboxed import/export/save_blend within configured workspace roots."
