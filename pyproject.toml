@@ -9,7 +9,7 @@ description = "Compact, transactional MCP server and zero-dependency Blender 4.2
 readme = "README.md"
 requires-python = ">=3.11"
 dependencies = [
-    "mcp>=1.2.0",
+    "mcp>=2.0.0",
     "pydantic>=2.7.0",
     "pydantic-settings>=2.2.0",
     "pyyaml>=6.0",
@@ -30,3 +30,8 @@ packages = ["mcp_server", "blender_extension"]
 [tool.pytest.ini_options]
 pythonpath = ["."]
 testpaths = ["tests"]
+asyncio_mode = "auto"
+asyncio_default_fixture_loop_scope = "function"
+markers = [
+    "integration: tests that spawn a real headless Blender process (opt-in via BLENDER_MCP_TEST_BLENDER_BIN)",
+]

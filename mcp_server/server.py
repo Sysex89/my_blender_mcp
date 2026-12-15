@@ -7,9 +7,21 @@ import sys
 from pathlib import Path
 from typing import Any
 
-from mcp.server import Server
+from mcp.server import Server, ServerRequestContext
 from mcp.server.stdio import stdio_server
-from mcp.types import AnyUrl, CallToolResult, Resource, ResourceTemplate, Tool
+from mcp.types import (
+    CallToolRequestParams,
+    CallToolResult,
+    ListResourcesResult,
+    ListResourceTemplatesResult,
+    ListToolsResult,
+    PaginatedRequestParams,
+    ReadResourceRequestParams,
+    ReadResourceResult,
+    Resource,
+    ResourceTemplate,
+    TextResourceContents,
+)
 
 from .compact import CompactOptions, CompactSerializer
 from .config import ServerConfig
@@ -17,22 +29,29 @@ from .ipc_client import BlenderIPCClient, IPCClientError
 from .registry import TOOL_SPECS, ToolSpec, build_mcp_tools, dispatch_tool_call
 from .skills import SkillRegistry
 
-CTX_RESOURCE_URI = AnyUrl("blender://context/active")
-SKILLS_INDEX_URI = AnyUrl("blender://skills/index")
+CTX_RESOURCE_URI = "blender://context/active"
+SKILLS_INDEX_URI = "blender://skills/index"
 
 
-def create_bridge(mcp_app: Server, cfg: ServerConfig) -> tuple[BlenderIPCClient, CompactSerializer]:
+def create_bridge(
+    cfg: ServerConfig,
+    *,
+    get_session: Any | None = None,
+) -> tuple[BlenderIPCClient, CompactSerializer]:
     serializer = CompactSerializer(CompactOptions.from_config(cfg))
 
     async def _on_ctx_changed(rev: int, _ctx: dict[str, Any]) -> None:
         if cfg.ctx_delivery not in ("both", "resource_push"):
             return
-        # Notify subscribed MCP hosts when the user clicks or switches modes in Blender
+        if get_session is None:
+            return
+        session = get_session()
+        if session is None:
+            return
         try:
-            session = mcp_app.request_context.session
             await session.send_resource_updated(CTX_RESOURCE_URI)
-        except LookupError:
-            pass  # No active request session bound yet
+        except Exception:
+            pass
 
     def _on_reconnect() -> None:
         # Force full active_context snapshot on the first tool call after reconnect
@@ -56,7 +75,7 @@ def list_skill_resources(
             uri=SKILLS_INDEX_URI,
             name="Blender Workflow Skills Index",
             description="Context-filtered index of procedural modeling, node, and UV playbooks.",
-            mimeType="application/json",
+            mime_type="application/json",
         )
     ]
     for doc, _ in registry.list_eligible(
@@ -66,10 +85,10 @@ def list_skill_resources(
     ):
         resources.append(
             Resource(
-                uri=AnyUrl(doc.uri),
+                uri=doc.uri,
                 name=doc.meta.id,
                 description=doc.meta.summary,
-                mimeType="text/markdown",
+                mime_type="text/markdown",
             )
         )
     return resources
@@ -82,7 +101,7 @@ def read_skill_resource(
     ipc_client: BlenderIPCClient,
 ) -> tuple[str, str]:
     """Returns (content, mime_type)."""
-    if uri == "blender://skills/index":
+    if uri == SKILLS_INDEX_URI:
         text = registry.render_index(
             cfg,
             blender_version=ipc_client.blender_version,
@@ -102,8 +121,8 @@ def read_skill_resource(
 
 
 def create_server(cfg: ServerConfig) -> tuple[Server, BlenderIPCClient]:
-    mcp_app = Server("blender-mcp")
-    ipc_client, serializer = create_bridge(mcp_app, cfg)
+    active_session: list[Any] = [None]
+    ipc_client, serializer = create_bridge(cfg, get_session=lambda: active_session[0])
 
     bundled_skills_dir = Path(__file__).resolve().parent / "skills"
     skill_registry = SkillRegistry(
@@ -113,15 +132,21 @@ def create_server(cfg: ServerConfig) -> tuple[Server, BlenderIPCClient]:
 
     spec_by_name: dict[str, ToolSpec] = {spec.name: spec for spec in TOOL_SPECS}
 
-    @mcp_app.list_tools()
-    async def _list_tools() -> list[Tool]:
-        return build_mcp_tools(TOOL_SPECS, cfg)
+    async def _on_list_tools(
+        ctx: ServerRequestContext[Any],
+        _params: PaginatedRequestParams | None,
+    ) -> ListToolsResult:
+        active_session[0] = ctx.session
+        return ListToolsResult(tools=build_mcp_tools(TOOL_SPECS, cfg))
 
-    @mcp_app.call_tool()
-    async def _call_tool(name: str, arguments: dict[str, Any] | None) -> CallToolResult:
+    async def _on_call_tool(
+        ctx: ServerRequestContext[Any],
+        params: CallToolRequestParams,
+    ) -> CallToolResult:
+        active_session[0] = ctx.session
         return await dispatch_tool_call(
-            name=name,
-            arguments=arguments or {},
+            name=params.name,
+            arguments=dict(params.arguments or {}),
             spec_by_name=spec_by_name,
             ipc_client=ipc_client,
             serializer=serializer,
@@ -129,45 +154,84 @@ def create_server(cfg: ServerConfig) -> tuple[Server, BlenderIPCClient]:
             cfg=cfg,
         )
 
-    @mcp_app.list_resources()
-    async def _list_resources() -> list[Resource]:
+    async def _on_list_resources(
+        ctx: ServerRequestContext[Any],
+        _params: PaginatedRequestParams | None,
+    ) -> ListResourcesResult:
+        active_session[0] = ctx.session
         resources: list[Resource] = [
             Resource(
                 uri=CTX_RESOURCE_URI,
                 name="Active Blender Context",
                 description="Live ambient Blender state (mode, active object, selection, cursor, frame, View3D).",
-                mimeType="application/json",
+                mime_type="application/json",
             )
         ]
         resources.extend(list_skill_resources(skill_registry, cfg, ipc_client))
-        return resources
+        return ListResourcesResult(resources=resources)
 
-    @mcp_app.list_resource_templates()
-    async def _list_resource_templates() -> list[ResourceTemplate]:
-        return [
-            ResourceTemplate(
-                uriTemplate="blender://skills/{skill_id}",
-                name="Blender Workflow Skill Playbook",
-                description="On-demand Markdown playbook for a specific Blender workflow.",
-                mimeType="text/markdown",
-            )
-        ]
+    async def _on_list_resource_templates(
+        ctx: ServerRequestContext[Any],
+        _params: PaginatedRequestParams | None,
+    ) -> ListResourceTemplatesResult:
+        active_session[0] = ctx.session
+        return ListResourceTemplatesResult(
+            resource_templates=[
+                ResourceTemplate(
+                    uri_template="blender://skills/{skill_id}",
+                    name="Blender Workflow Skill Playbook",
+                    description="On-demand Markdown playbook for a specific Blender workflow.",
+                    mime_type="text/markdown",
+                )
+            ]
+        )
 
-    @mcp_app.read_resource()
-    async def _read_resource(uri: AnyUrl) -> str:
-        uri_str = str(uri)
-        if uri_str == "blender://context/active":
+    async def _on_read_resource(
+        ctx: ServerRequestContext[Any],
+        params: ReadResourceRequestParams,
+    ) -> ReadResourceResult:
+        active_session[0] = ctx.session
+        uri_str = str(params.uri)
+        if uri_str == CTX_RESOURCE_URI:
             if ipc_client.latest_ctx is None:
                 try:
                     await ipc_client.call("ping", {})
                 except IPCClientError:
                     pass
-            payload = ipc_client.latest_ctx or {"rev": ipc_client.latest_rev, "connected": ipc_client.connected}
-            return json.dumps(payload, separators=(",", ":"))
+            payload = ipc_client.latest_ctx or {
+                "rev": ipc_client.latest_rev,
+                "connected": ipc_client.connected,
+            }
+            return ReadResourceResult(
+                contents=[
+                    TextResourceContents(
+                        uri=CTX_RESOURCE_URI,
+                        text=json.dumps(payload, separators=(",", ":")),
+                        mime_type="application/json",
+                    )
+                ]
+            )
 
-        content, _mime = read_skill_resource(uri_str, skill_registry, cfg, ipc_client)
-        return content
+        content, mime = read_skill_resource(uri_str, skill_registry, cfg, ipc_client)
+        return ReadResourceResult(
+            contents=[
+                TextResourceContents(
+                    uri=uri_str,
+                    text=content,
+                    mime_type=mime,
+                )
+            ]
+        )
 
+    mcp_app = Server(
+        "blender-mcp",
+        version="0.1.0",
+        on_list_tools=_on_list_tools,
+        on_call_tool=_on_call_tool,
+        on_list_resources=_on_list_resources,
+        on_list_resource_templates=_on_list_resource_templates,
+        on_read_resource=_on_read_resource,
+    )
     return mcp_app, ipc_client
 
 
