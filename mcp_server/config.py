@@ -18,6 +18,10 @@ class ServerConfig(BaseSettings):
     transport: Literal["stdio", "streamable-http"] = "stdio"
     http_host: str = "127.0.0.1"
     http_port: int = Field(default=8765, ge=1024, le=65535)
+    stateless_http: bool = Field(
+        default=False,
+        description="Run Streamable HTTP in stateless mode (no server-side HTTP session state).",
+    )
     ipc_endpoint: str = Field(
         default="auto",
         description="'auto' resolves $XDG_RUNTIME_DIR/blender-mcp.sock on POSIX or tcp://127.0.0.1:0 lockfile on Windows.",
@@ -83,6 +87,10 @@ class ServerConfig(BaseSettings):
     flatten_json_schema: bool = Field(
         default=True,
         description="Inline $defs/$ref and strip unsupported keywords for stricter MCP/LLM tool-calling parsers.",
+    )
+    emit_structured_content: bool = Field(
+        default=True,
+        description="Expose outputSchema on tools and emit structuredContent alongside TextContent (MCP 2025/2026).",
     )
 
     # --- Observability & Testing ---

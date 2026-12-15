@@ -6,7 +6,7 @@ from dataclasses import dataclass
 from datetime import datetime, timezone
 from typing import Any
 
-from mcp.types import CallToolResult, ImageContent, TextContent, Tool
+from mcp.types import CallToolResult, ImageContent, TextContent, Tool, ToolAnnotations
 from pydantic import BaseModel, ValidationError
 
 from .compact import CompactSerializer
@@ -37,133 +37,248 @@ from .schemas.verify_batch import (
 )
 
 
+TOOL_RESPONSE_OUTPUT_SCHEMA: dict[str, Any] = {
+    "type": "object",
+    "additionalProperties": False,
+    "required": ["ok", "rev"],
+    "properties": {
+        "ok": {"type": "boolean"},
+        "rev": {"type": "integer", "minimum": 0},
+        "undo": {"type": "string"},
+        "data": {},
+        "error": {
+            "type": "object",
+            "required": ["code", "message"],
+            "properties": {
+                "code": {"type": "string"},
+                "message": {"type": "string"},
+                "step": {"type": "integer"},
+                "rolled_back": {"type": "boolean"},
+                "hint": {"type": "string"},
+                "details": {"type": "object"},
+            },
+        },
+        "ctx": {"type": "object"},
+    },
+}
+
+
 @dataclass(frozen=True)
 class ToolSpec:
     name: str
+    title: str
     description: str
     model: type[BaseModel]
     toolset: ToolsetName
     mutating: bool = True
     inline_schema: bool = True  # Set False on scene.batch to keep batch args lean
+    read_only_hint: bool = False
+    destructive_hint: bool = True
+    idempotent_hint: bool = False
+    open_world_hint: bool = False
 
 
 TOOL_SPECS: list[ToolSpec] = [
     ToolSpec(
         name="scene.inspect",
+        title="Inspect Blender Scene",
         description="Read-only inspection of scene tree, object details, materials, node graphs, node catalog, collections, render settings, undo stack, armatures, animation, or .blend audit.",
         model=SceneInspectArgs,
         toolset="core",
         mutating=False,
+        read_only_hint=True,
+        destructive_hint=False,
+        idempotent_hint=True,
+        open_world_hint=False,
     ),
     ToolSpec(
         name="scene.batch",
+        title="Execute Atomic Scene Batch",
         description="Execute multiple operations atomically in one Blender main-thread tick and one Ctrl+Z entry, with $N.field bindings and automatic rollback on failure.",
         model=SceneBatchArgs,
         toolset="core",
         mutating=True,
         inline_schema=False,
+        read_only_hint=False,
+        destructive_hint=True,
+        idempotent_hint=False,
+        open_world_hint=False,
     ),
     ToolSpec(
         name="object.manage",
+        title="Manage Scene Objects",
         description="Manage scene objects: transform, parent, collection link, duplicate, delete, shading, origin, material assignment, visibility, rename, and create/configure cameras, lights, and empties.",
         model=ObjectManageArgs,
         toolset="core",
         mutating=True,
+        read_only_hint=False,
+        destructive_hint=True,
+        idempotent_hint=False,
+        open_world_hint=False,
     ),
     ToolSpec(
         name="mesh.create",
+        title="Create Mesh Object",
         description="Create parametric primitive meshes (box, cylinder, cone, uv_sphere, ico_sphere, grid) or raw indexed meshes.",
         model=MeshCreateArgs,
         toolset="mesh",
         mutating=True,
+        read_only_hint=False,
+        destructive_hint=False,
+        idempotent_hint=False,
+        open_world_hint=False,
     ),
     ToolSpec(
         name="mesh.edit_bmesh",
+        title="Edit Mesh Geometry (BMesh)",
         description="Run pure bmesh modeling operations (extrude, inset, bevel, bisect, merge_by_distance, subdivide, transform_elements, set_edge_flags, cleanup) with geometric selectors.",
         model=MeshEditBmeshArgs,
         toolset="mesh",
         mutating=True,
+        read_only_hint=False,
+        destructive_hint=True,
+        idempotent_hint=False,
+        open_world_hint=False,
     ),
     ToolSpec(
         name="curve.manage",
+        title="Manage Curves",
         description="Create or edit Bezier, NURBS, and Poly curves, configure bevel/extrude geometry, and convert curves to meshes.",
         model=CurveManageArgs,
         toolset="curve",
         mutating=True,
+        read_only_hint=False,
+        destructive_hint=True,
+        idempotent_hint=False,
+        open_world_hint=False,
     ),
     ToolSpec(
         name="modifier.configure",
+        title="Configure Object Modifiers",
         description="Add, upsert, remove, apply, or reorder object modifiers (Bevel, Boolean, Solidify, Subsurf, Array, Mirror, WeightedNormal, Remesh, Geometry Nodes).",
         model=ModifierConfigureArgs,
         toolset="mesh",
         mutating=True,
+        read_only_hint=False,
+        destructive_hint=True,
+        idempotent_hint=False,
+        open_world_hint=False,
     ),
     ToolSpec(
         name="nodegraph.build",
+        title="Build Node Graph",
         description="Build or patch Shader, World, Geometry Nodes, and Compositor node graphs with version-safe node/socket resolution.",
         model=NodeGraphBuildArgs,
         toolset="nodes",
         mutating=True,
+        read_only_hint=False,
+        destructive_hint=True,
+        idempotent_hint=False,
+        open_world_hint=False,
     ),
     ToolSpec(
         name="uv.operate",
+        title="Operate on UVs",
         description="Perform UV unwrapping, smart project, seam marking/clearing, and island packing on mesh objects.",
         model=UvOperateArgs,
         toolset="uv",
         mutating=True,
+        read_only_hint=False,
+        destructive_hint=True,
+        idempotent_hint=False,
+        open_world_hint=False,
     ),
     ToolSpec(
         name="armature.edit",
+        title="Edit Armature & Rigging",
         description="Create and edit armatures, bones, bone collections, pose transforms, constraints, and mesh skinning/binding.",
         model=ArmatureEditArgs,
         toolset="rigging",
         mutating=True,
+        read_only_hint=False,
+        destructive_hint=True,
+        idempotent_hint=False,
+        open_world_hint=False,
     ),
     ToolSpec(
         name="anim.keyframe",
+        title="Keyframe Animation",
         description="Set or delete keyframes, assign actions/slots (Blender 4.2–5.x), and configure timeline range and FPS.",
         model=AnimKeyframeArgs,
         toolset="anim",
         mutating=True,
+        read_only_hint=False,
+        destructive_hint=True,
+        idempotent_hint=False,
+        open_world_hint=False,
     ),
     ToolSpec(
         name="spatial.verify",
+        title="Verify Spatial Geometry",
         description="Evaluate geometry via depsgraph + world-space BVHTree to verify topology, bounds, grounding, intersections, clearance, and UV health, with optional rollback assertions.",
         model=SpatialVerifyArgs,
         toolset="verify",
         mutating=False,
+        read_only_hint=True,
+        destructive_hint=False,
+        idempotent_hint=True,
+        open_world_hint=False,
     ),
     ToolSpec(
         name="viewport.capture",
+        title="Capture Viewport Image",
         description="Capture a framed viewport image (base64 WebP/JPEG/PNG) targeting specified focus objects or camera angles.",
         model=ViewportCaptureArgs,
         toolset="vision",
         mutating=False,
+        read_only_hint=True,
+        destructive_hint=False,
+        idempotent_hint=True,
+        open_world_hint=False,
     ),
     ToolSpec(
         name="io.transfer",
+        title="Import / Export / Save Files",
         description="Sandboxed import, export, or save_blend for glb, gltf, fbx, obj, stl, usd, and blend files within configured workspace_roots.",
         model=IoTransferArgs,
         toolset="io",
         mutating=True,
+        read_only_hint=False,
+        destructive_hint=True,
+        idempotent_hint=False,
+        open_world_hint=True,
     ),
     ToolSpec(
         name="history.undo",
+        title="Undo / Redo / Inspect History",
         description="Inspect the agent undo stack or safely undo/redo agent-committed transactions.",
         model=HistoryUndoArgs,
         toolset="core",
         mutating=False,  # read_only allows inspect_stack; undo/redo guarded in dispatch_tool_call
+        read_only_hint=False,
+        destructive_hint=True,
+        idempotent_hint=False,
+        open_world_hint=False,
     ),
 ]
 
 
-def build_mcp_tools(registry: list[ToolSpec], cfg: ServerConfig) -> list[Tool]:
+def _build_tool_input_schema(spec: ToolSpec, cfg: ServerConfig) -> dict[str, Any]:
     flatten_opts = SchemaFlattenOptions(
         strip_titles=True,
         const_to_enum=True,
         convert_prefix_items=True,
         nullable_style="type_array",
     )
+    if cfg.flatten_json_schema and spec.inline_schema:
+        return flatten_pydantic_schema(spec.model, flatten_opts)
+    if spec.name == "scene.batch" and cfg.flatten_json_schema:
+        # Lean external schema for local LLMs; full SceneBatchArgs runs on validation
+        return _lean_batch_schema(max_steps=cfg.max_batch_steps)
+    return spec.model.model_json_schema(mode="validation")
+
+
+def build_mcp_tools(registry: list[ToolSpec], cfg: ServerConfig) -> list[Tool]:
     tools: list[Tool] = []
     for spec in registry:
         if spec.toolset not in cfg.enabled_toolsets:
@@ -171,15 +286,26 @@ def build_mcp_tools(registry: list[ToolSpec], cfg: ServerConfig) -> list[Tool]:
         if cfg.read_only and spec.mutating:
             continue
 
-        if cfg.flatten_json_schema and spec.inline_schema:
-            schema = flatten_pydantic_schema(spec.model, flatten_opts)
-        elif spec.name == "scene.batch" and cfg.flatten_json_schema:
-            # Lean external schema for local LLMs; full SceneBatchArgs runs on validation
-            schema = _lean_batch_schema(max_steps=cfg.max_batch_steps)
-        else:
-            schema = spec.model.model_json_schema(mode="validation")
+        is_ro = spec.read_only_hint or (cfg.read_only and spec.name == "history.undo")
+        is_destructive = False if is_ro else spec.destructive_hint
+        annotations = ToolAnnotations(
+            title=spec.title,
+            read_only_hint=is_ro,
+            destructive_hint=is_destructive,
+            idempotent_hint=spec.idempotent_hint or is_ro,
+            open_world_hint=spec.open_world_hint,
+        )
 
-        tools.append(Tool(name=spec.name, description=spec.description, inputSchema=schema))
+        tools.append(
+            Tool(
+                name=spec.name,
+                title=spec.title,
+                description=spec.description,
+                input_schema=_build_tool_input_schema(spec, cfg),
+                output_schema=TOOL_RESPONSE_OUTPUT_SCHEMA if cfg.emit_structured_content else None,
+                annotations=annotations,
+            )
+        )
     return tools
 
 
@@ -214,6 +340,8 @@ def build_tool_result(
     name: str,
     resp: ToolResponse[Any],
     serializer: CompactSerializer,
+    *,
+    emit_structured_content: bool = True,
 ) -> CallToolResult:
     image_block: ImageContent | None = None
 
@@ -222,14 +350,18 @@ def build_tool_result(
         b64 = data_copy.pop("data_b64", None)
         mime = data_copy.get("mime_type", "image/webp")
         if isinstance(b64, str):
-            image_block = ImageContent(type="image", data=b64, mimeType=mime)
+            image_block = ImageContent(type="image", data=b64, mime_type=mime)
             resp = resp.model_copy(update={"data": data_copy})
 
-    text, is_error = serializer.to_mcp_tool_result(resp)
+    structured_dict, text, is_error = serializer.to_mcp_payload(resp)
     blocks: list[TextContent | ImageContent] = [TextContent(type="text", text=text)]
     if image_block is not None:
         blocks.append(image_block)
-    return CallToolResult(content=blocks, isError=is_error)
+    return CallToolResult(
+        content=blocks,
+        structured_content=structured_dict if emit_structured_content else None,
+        is_error=is_error,
+    )
 
 
 def _append_audit_record(
@@ -269,11 +401,17 @@ async def dispatch_tool_call(
     cfg: ServerConfig | None = None,
 ) -> CallToolResult:
     t0 = time.monotonic()
+    emit_structured = cfg.emit_structured_content if cfg is not None else True
 
     def _finish(resp: ToolResponse[Any]) -> CallToolResult:
         if cfg is not None:
             _append_audit_record(cfg, op=name, resp=resp, duration_ms=(time.monotonic() - t0) * 1000.0)
-        return build_tool_result(name, resp, serializer)
+        return build_tool_result(
+            name,
+            resp,
+            serializer,
+            emit_structured_content=emit_structured,
+        )
 
     spec = spec_by_name.get(name)
     if spec is None:

@@ -25,6 +25,12 @@ Run the MCP server over stdio:
 blender-mcp --compact
 ```
 
+Or over Streamable HTTP (2026 MCP spec, with optional `--stateless-http`):
+
+```bash
+blender-mcp --transport streamable-http --http-host 127.0.0.1 --http-port 8765
+```
+
 Or auto-spawn headless Blender on demand when no GUI instance is running:
 
 ```bash

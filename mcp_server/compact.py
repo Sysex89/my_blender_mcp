@@ -110,6 +110,20 @@ class CompactSerializer:
             return json.dumps(data, separators=(",", ":"), ensure_ascii=False)
         return json.dumps(data, indent=2, ensure_ascii=False)
 
+    def to_mcp_payload(
+        self,
+        resp: ToolResponse[Any],
+        *,
+        force_full_ctx: bool = False,
+    ) -> tuple[dict[str, Any], str, bool]:
+        """Returns (structured_dict, text_payload, is_error) in a single pass."""
+        data = self.serialize_dict(resp, force_full_ctx=force_full_ctx)
+        if self.opts.enabled:
+            text = json.dumps(data, separators=(",", ":"), ensure_ascii=False)
+        else:
+            text = json.dumps(data, indent=2, ensure_ascii=False)
+        return data, text, (not resp.ok)
+
     def to_mcp_tool_result(
         self,
         resp: ToolResponse[Any],
@@ -117,8 +131,7 @@ class CompactSerializer:
         force_full_ctx: bool = False,
     ) -> tuple[str, bool]:
         """Returns (text_payload, is_error) ensuring MCP protocol isError matches resp.ok."""
-        text = self.serialize_json(resp, force_full_ctx=force_full_ctx)
-        is_error = not resp.ok
+        _data, text, is_error = self.to_mcp_payload(resp, force_full_ctx=force_full_ctx)
         return text, is_error
 
     def _shape_context(

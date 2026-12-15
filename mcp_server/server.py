@@ -3,15 +3,17 @@ from __future__ import annotations
 import argparse
 import asyncio
 import json
-import sys
+from collections.abc import AsyncIterator
+from contextlib import asynccontextmanager
 from pathlib import Path
 from typing import Any
 
-from mcp.server import Server, ServerRequestContext
+from mcp.server import CacheHint, Server, ServerRequestContext
 from mcp.server.stdio import stdio_server
 from mcp.types import (
     CallToolRequestParams,
     CallToolResult,
+    EmptyResult,
     ListResourcesResult,
     ListResourceTemplatesResult,
     ListToolsResult,
@@ -20,7 +22,9 @@ from mcp.types import (
     ReadResourceResult,
     Resource,
     ResourceTemplate,
+    SubscribeRequestParams,
     TextResourceContents,
+    UnsubscribeRequestParams,
 )
 
 from .compact import CompactOptions, CompactSerializer
@@ -33,25 +37,35 @@ CTX_RESOURCE_URI = "blender://context/active"
 SKILLS_INDEX_URI = "blender://skills/index"
 
 
+def _extract_progress_token(meta: Any) -> str | int | None:
+    if meta is None:
+        return None
+    if isinstance(meta, dict):
+        tok = meta.get("progress_token")
+        if tok is None:
+            tok = meta.get("progressToken")
+        return tok if isinstance(tok, (str, int)) else None
+    tok = getattr(meta, "progress_token", None)
+    return tok if isinstance(tok, (str, int)) else None
+
+
 def create_bridge(
     cfg: ServerConfig,
     *,
-    get_session: Any | None = None,
+    get_sessions: Any | None = None,
 ) -> tuple[BlenderIPCClient, CompactSerializer]:
     serializer = CompactSerializer(CompactOptions.from_config(cfg))
 
     async def _on_ctx_changed(rev: int, _ctx: dict[str, Any]) -> None:
         if cfg.ctx_delivery not in ("both", "resource_push"):
             return
-        if get_session is None:
+        if get_sessions is None:
             return
-        session = get_session()
-        if session is None:
-            return
-        try:
-            await session.send_resource_updated(CTX_RESOURCE_URI)
-        except Exception:
-            pass
+        for session in list(get_sessions()):
+            try:
+                await session.send_resource_updated(CTX_RESOURCE_URI)
+            except Exception:
+                pass
 
     def _on_reconnect() -> None:
         # Force full active_context snapshot on the first tool call after reconnect
@@ -120,9 +134,20 @@ def read_skill_resource(
     raise KeyError(f"Unsupported skill URI: '{uri}'")
 
 
-def create_server(cfg: ServerConfig) -> tuple[Server, BlenderIPCClient]:
-    active_session: list[Any] = [None]
-    ipc_client, serializer = create_bridge(cfg, get_session=lambda: active_session[0])
+def create_server(
+    cfg: ServerConfig,
+    *,
+    manage_ipc_lifespan: bool = True,
+) -> tuple[Server[Any], BlenderIPCClient]:
+    active_sessions: set[Any] = set()
+    subscribed_ctx_sessions: set[Any] = set()
+
+    def _target_sessions() -> list[Any]:
+        if subscribed_ctx_sessions:
+            return list(subscribed_ctx_sessions)
+        return list(active_sessions)
+
+    ipc_client, serializer = create_bridge(cfg, get_sessions=_target_sessions)
 
     bundled_skills_dir = Path(__file__).resolve().parent / "skills"
     skill_registry = SkillRegistry(
@@ -131,22 +156,55 @@ def create_server(cfg: ServerConfig) -> tuple[Server, BlenderIPCClient]:
     )
 
     spec_by_name: dict[str, ToolSpec] = {spec.name: spec for spec in TOOL_SPECS}
+    cached_tools = build_mcp_tools(TOOL_SPECS, cfg)
+    tool_schemas_by_name: dict[str, dict[str, Any]] = {
+        t.name: t.input_schema for t in cached_tools
+    }
+
+    @asynccontextmanager
+    async def _lifespan(_server: Server[Any]) -> AsyncIterator[dict[str, Any]]:
+        if manage_ipc_lifespan and not cfg.dry_run_validate:
+            await ipc_client.start()
+        try:
+            yield {"ipc_client": ipc_client, "config": cfg}
+        finally:
+            if manage_ipc_lifespan:
+                await ipc_client.close()
 
     async def _on_list_tools(
         ctx: ServerRequestContext[Any],
         _params: PaginatedRequestParams | None,
     ) -> ListToolsResult:
-        active_session[0] = ctx.session
-        return ListToolsResult(tools=build_mcp_tools(TOOL_SPECS, cfg))
+        active_sessions.add(ctx.session)
+        return ListToolsResult(tools=cached_tools)
 
     async def _on_call_tool(
         ctx: ServerRequestContext[Any],
         params: CallToolRequestParams,
     ) -> CallToolResult:
-        active_session[0] = ctx.session
-        return await dispatch_tool_call(
+        active_sessions.add(ctx.session)
+        args = dict(params.arguments or {})
+        progress_token = _extract_progress_token(ctx.meta)
+        total_units = (
+            float(len(args["steps"]))
+            if params.name == "scene.batch" and isinstance(args.get("steps"), list) and args["steps"]
+            else 1.0
+        )
+
+        if progress_token is not None:
+            try:
+                await ctx.session.send_progress_notification(
+                    progress_token=progress_token,
+                    progress=0.0,
+                    total=total_units,
+                    message=f"Executing {params.name}",
+                )
+            except Exception:
+                pass
+
+        result = await dispatch_tool_call(
             name=params.name,
-            arguments=dict(params.arguments or {}),
+            arguments=args,
             spec_by_name=spec_by_name,
             ipc_client=ipc_client,
             serializer=serializer,
@@ -154,11 +212,24 @@ def create_server(cfg: ServerConfig) -> tuple[Server, BlenderIPCClient]:
             cfg=cfg,
         )
 
+        if progress_token is not None:
+            try:
+                await ctx.session.send_progress_notification(
+                    progress_token=progress_token,
+                    progress=total_units,
+                    total=total_units,
+                    message=f"Completed {params.name}" if not result.is_error else f"Failed {params.name}",
+                )
+            except Exception:
+                pass
+
+        return result
+
     async def _on_list_resources(
         ctx: ServerRequestContext[Any],
         _params: PaginatedRequestParams | None,
     ) -> ListResourcesResult:
-        active_session[0] = ctx.session
+        active_sessions.add(ctx.session)
         resources: list[Resource] = [
             Resource(
                 uri=CTX_RESOURCE_URI,
@@ -174,7 +245,7 @@ def create_server(cfg: ServerConfig) -> tuple[Server, BlenderIPCClient]:
         ctx: ServerRequestContext[Any],
         _params: PaginatedRequestParams | None,
     ) -> ListResourceTemplatesResult:
-        active_session[0] = ctx.session
+        active_sessions.add(ctx.session)
         return ListResourceTemplatesResult(
             resource_templates=[
                 ResourceTemplate(
@@ -190,10 +261,10 @@ def create_server(cfg: ServerConfig) -> tuple[Server, BlenderIPCClient]:
         ctx: ServerRequestContext[Any],
         params: ReadResourceRequestParams,
     ) -> ReadResourceResult:
-        active_session[0] = ctx.session
+        active_sessions.add(ctx.session)
         uri_str = str(params.uri)
         if uri_str == CTX_RESOURCE_URI:
-            if ipc_client.latest_ctx is None:
+            if ipc_client.latest_ctx is None and not cfg.dry_run_validate:
                 try:
                     await ipc_client.call("ping", {})
                 except IPCClientError:
@@ -223,16 +294,60 @@ def create_server(cfg: ServerConfig) -> tuple[Server, BlenderIPCClient]:
             ]
         )
 
-    mcp_app = Server(
+    async def _on_subscribe_resource(
+        ctx: ServerRequestContext[Any],
+        params: SubscribeRequestParams,
+    ) -> EmptyResult:
+        active_sessions.add(ctx.session)
+        if str(params.uri) == CTX_RESOURCE_URI:
+            subscribed_ctx_sessions.add(ctx.session)
+        return EmptyResult()
+
+    async def _on_unsubscribe_resource(
+        ctx: ServerRequestContext[Any],
+        params: UnsubscribeRequestParams,
+    ) -> EmptyResult:
+        if str(params.uri) == CTX_RESOURCE_URI:
+            subscribed_ctx_sessions.discard(ctx.session)
+        return EmptyResult()
+
+    mcp_app: Server[Any] = Server(
         "blender-mcp",
         version="0.1.0",
+        title="Blender MCP Server",
+        description="Transactional, schema-validated MCP server for Blender 4.2+ and 5.x.",
+        cache_hints={
+            "tools/list": CacheHint(ttl_ms=60_000, scope="private"),
+            "resources/templates/list": CacheHint(ttl_ms=60_000, scope="private"),
+        },
+        lifespan=_lifespan,
+        get_tool_input_schema=tool_schemas_by_name.get,
         on_list_tools=_on_list_tools,
         on_call_tool=_on_call_tool,
         on_list_resources=_on_list_resources,
         on_list_resource_templates=_on_list_resource_templates,
         on_read_resource=_on_read_resource,
+        on_subscribe_resource=_on_subscribe_resource,
+        on_unsubscribe_resource=_on_unsubscribe_resource,
     )
     return mcp_app, ipc_client
+
+
+def create_streamable_http_app(
+    cfg: ServerConfig,
+    *,
+    streamable_http_path: str = "/mcp",
+    manage_ipc_lifespan: bool = True,
+) -> tuple[Any, Server[Any], BlenderIPCClient]:
+    """Builds a Starlette ASGI app serving MCP over Streamable HTTP (2026 spec)."""
+    mcp_app, ipc_client = create_server(cfg, manage_ipc_lifespan=manage_ipc_lifespan)
+    asgi_app = mcp_app.streamable_http_app(
+        streamable_http_path=streamable_http_path,
+        json_response=True,
+        stateless_http=cfg.stateless_http,
+        host=cfg.http_host,
+    )
+    return asgi_app, mcp_app, ipc_client
 
 
 def _parse_cli_args(argv: list[str] | None = None) -> argparse.Namespace:
@@ -247,6 +362,13 @@ def _parse_cli_args(argv: list[str] | None = None) -> argparse.Namespace:
     parser.add_argument("--transport", choices=("stdio", "streamable-http"), default=None)
     parser.add_argument("--http-host", type=str, default=None)
     parser.add_argument("--http-port", type=int, default=None)
+    parser.add_argument("--stateless-http", dest="stateless_http", action="store_true", default=None)
+    parser.add_argument(
+        "--no-structured-content",
+        dest="emit_structured_content",
+        action="store_false",
+        default=None,
+    )
     parser.add_argument("--dry-run-validate", dest="dry_run_validate", action="store_true", default=None)
     return parser.parse_args(argv)
 
@@ -264,6 +386,8 @@ def _load_config(argv: list[str] | None = None) -> ServerConfig:
         "transport",
         "http_host",
         "http_port",
+        "stateless_http",
+        "emit_structured_content",
         "dry_run_validate",
     ):
         val = getattr(cli, key)
@@ -273,27 +397,27 @@ def _load_config(argv: list[str] | None = None) -> ServerConfig:
 
 
 async def _run_stdio(cfg: ServerConfig) -> None:
-    mcp_app, ipc_client = create_server(cfg)
-    await ipc_client.start()
-    try:
-        async with stdio_server() as (read_stream, write_stream):
-            await mcp_app.run(
-                read_stream,
-                write_stream,
-                mcp_app.create_initialization_options(),
-            )
-    finally:
-        await ipc_client.close()
+    mcp_app, _ipc_client = create_server(cfg, manage_ipc_lifespan=True)
+    async with stdio_server() as (read_stream, write_stream):
+        await mcp_app.run(
+            read_stream,
+            write_stream,
+            mcp_app.create_initialization_options(),
+        )
+
+
+def _run_streamable_http(cfg: ServerConfig) -> None:
+    import uvicorn
+
+    asgi_app, _mcp_app, _ipc_client = create_streamable_http_app(cfg, manage_ipc_lifespan=True)
+    uvicorn.run(asgi_app, host=cfg.http_host, port=cfg.http_port)
 
 
 def main(argv: list[str] | None = None) -> int:
     cfg = _load_config(argv)
-    if cfg.transport != "stdio":
-        print(
-            f"[blender-mcp] Transport '{cfg.transport}' is not enabled in this runner; use --transport stdio.",
-            file=sys.stderr,
-        )
-        return 2
+    if cfg.transport == "streamable-http":
+        _run_streamable_http(cfg)
+        return 0
     asyncio.run(_run_stdio(cfg))
     return 0
 
