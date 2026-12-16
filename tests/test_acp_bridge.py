@@ -333,3 +333,40 @@ async def test_sidecar_http_auth_and_cli_args(mock_acp_agent_path: Path, tmp_pat
         r_health = await http.get("/health", headers={"X-Bridge-Token": "secret-sidecar-token"})
         assert r_health.status_code == 200
         assert r_health.json()["ok"] is True
+
+
+def _make_executable(path: Path) -> Path:
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_text("#!/bin/sh\n", encoding="utf-8")
+    path.chmod(0o755)
+    return path
+
+
+def test_cli_finds_agent_in_user_bin_dir_when_path_lacks_it(tmp_path: Path):
+    """Flatpak Blender runs the sidecar with PATH=/app/bin:/usr/bin, so ~/.local/bin/agy is invisible."""
+    from acp_bridge.cli import _resolve_agent_cmd
+
+    agy = _make_executable(tmp_path / ".local" / "bin" / "agy")
+    resolved = _resolve_agent_cmd(["agy", "acp", "--stdio"], path=str(tmp_path / "empty"), home=tmp_path)
+    assert resolved == [str(agy), "acp", "--stdio"]
+
+
+def test_cli_keeps_agent_found_on_path_and_explicit_paths(tmp_path: Path):
+    from acp_bridge.cli import _resolve_agent_cmd
+
+    _make_executable(tmp_path / "onpath" / "agy")
+    _make_executable(tmp_path / ".local" / "bin" / "agy")
+    assert _resolve_agent_cmd(["agy", "acp"], path=str(tmp_path / "onpath"), home=tmp_path) == ["agy", "acp"]
+    explicit = ["/opt/agents/agy", "acp"]
+    assert _resolve_agent_cmd(explicit, path=str(tmp_path / "empty"), home=tmp_path) == explicit
+
+
+def test_cli_missing_agent_exits_with_actionable_message(tmp_path: Path):
+    from acp_bridge.cli import _resolve_agent_cmd
+
+    with pytest.raises(SystemExit) as exc:
+        _resolve_agent_cmd(["agy", "acp", "--stdio"], path="/app/bin:/usr/bin", home=tmp_path)
+    msg = str(exc.value)
+    assert "'agy'" in msg
+    assert "/app/bin:/usr/bin" in msg
+    assert "BLENDER_MCP_ACP_AGENT_CMD" in msg

@@ -195,18 +195,86 @@ def test_extension_acp_sidecar_tcp_endpoint(monkeypatch: pytest.MonkeyPatch, tmp
     launched_cmds: list[list[str]] = []
 
     class _FakePopen:
-        def __init__(self, cmd: list[str]) -> None:
+        def __init__(self, cmd: list[str], **_kw: Any) -> None:
             launched_cmds.append(cmd)
 
         def poll(self) -> None:
             return None
 
+    monkeypatch.setenv("XDG_CACHE_HOME", str(tmp_path / "cache"))
     monkeypatch.setattr(blender_extension.subprocess, "Popen", _FakePopen)
+    port_checks = iter([False, True])  # free before launch, answering after
+    monkeypatch.setattr(blender_extension, "_port_accepts", lambda _host, _port: next(port_checks))
     url = blender_extension._open_or_start_acp_sidecar()
     assert "http://127.0.0.1:55555/" not in url  # sidecar port is 8775
     assert "--ipc-endpoint" in launched_cmds[0]
     idx = launched_cmds[0].index("--ipc-endpoint")
     assert launched_cmds[0][idx + 1] == str(disc_json)
+
+
+
+def test_extension_acp_sidecar_reports_early_exit_with_log_tail(monkeypatch: pytest.MonkeyPatch, tmp_path: Path):
+    """The sidecar used to die unseen (agent not on the flatpak PATH) while the panel reported success."""
+    _setup_mock_blender_modules(monkeypatch)
+    import blender_extension
+
+    fake_cli = tmp_path / "blender-mcp-acp"
+    fake_cli.write_text("#!/bin/sh\n", encoding="utf-8")
+    fake_srv = types.SimpleNamespace(endpoint_info={"transport": "unix", "path": "/x.sock"}, discovery_path=None)
+    monkeypatch.setattr(blender_extension, "_server", fake_srv)
+    monkeypatch.setattr(blender_extension, "_acp_proc", None)
+    monkeypatch.setattr(blender_extension, "_acp_url", None)
+    monkeypatch.setenv("BLENDER_MCP_ACP_BIN", str(fake_cli))
+    monkeypatch.setenv("XDG_CACHE_HOME", str(tmp_path / "cache"))
+
+    class _DyingPopen:
+        def __init__(self, _cmd: list[str], **kw: Any) -> None:
+            out = kw["stdout"]
+            out.write(b"[blender-mcp-acp] Agent command : agy acp --stdio\n")
+            out.write(b"Error: ACP agent 'agy' not found on PATH (/app/bin:/usr/bin)\n")
+            out.flush()
+
+        def poll(self) -> int:
+            return 1
+
+    monkeypatch.setattr(blender_extension.subprocess, "Popen", _DyingPopen)
+    monkeypatch.setattr(blender_extension, "_port_accepts", lambda _host, _port: False)
+
+    blender_extension._open_or_start_acp_sidecar()
+    assert blender_extension._acp_status[0] == "starting"
+
+    # One timer tick: the process has exited, so the panel shows why.
+    assert blender_extension._check_sidecar_start() is None
+    state, detail = blender_extension._acp_status
+    assert state == "failed"
+    assert "'agy' not found" in detail
+    assert str(tmp_path / "cache" / "blender-mcp" / "acp-sidecar.log") in detail
+    assert blender_extension._acp_proc is None
+    assert blender_extension._acp_url is None
+
+
+
+def test_extension_acp_sidecar_refuses_busy_port(monkeypatch: pytest.MonkeyPatch, tmp_path: Path):
+    """A leftover sidecar on the port would answer the readiness check but reject the new token."""
+    _setup_mock_blender_modules(monkeypatch)
+    import blender_extension
+    from blender_extension.errors import HandlerError
+
+    fake_cli = tmp_path / "blender-mcp-acp"
+    fake_cli.write_text("#!/bin/sh\n", encoding="utf-8")
+    monkeypatch.setattr(blender_extension, "_server", types.SimpleNamespace(endpoint_info={}, discovery_path=None))
+    monkeypatch.setattr(blender_extension, "_acp_proc", None)
+    monkeypatch.setattr(blender_extension, "_acp_url", None)
+    monkeypatch.setenv("BLENDER_MCP_ACP_BIN", str(fake_cli))
+    launched: list[Any] = []
+    monkeypatch.setattr(blender_extension.subprocess, "Popen", lambda *a, **kw: launched.append(a))
+    monkeypatch.setattr(blender_extension, "_port_accepts", lambda _host, _port: True)
+
+    with pytest.raises(HandlerError) as exc:
+        blender_extension._open_or_start_acp_sidecar()
+    assert exc.value.code == "ERR_VALIDATION"
+    assert "8775" in exc.value.message
+    assert launched == []
 
 
 def test_undo_guard_policies_batch_forbid_and_tx_hygiene(monkeypatch: pytest.MonkeyPatch):

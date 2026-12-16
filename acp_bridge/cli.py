@@ -4,6 +4,7 @@ import argparse
 import os
 import secrets
 import shlex
+import shutil
 import socket
 import threading
 import time
@@ -19,6 +20,29 @@ from .session import BlenderACPSessionManager
 from .web_ui import create_sidecar_app
 
 DEFAULT_AGENT_CMD = "agy acp --stdio"
+
+# Per-user install locations searched when the agent is not on PATH. A sandboxed
+# launcher (flatpak Blender runs the sidecar with PATH=/app/bin:/usr/bin) hides them.
+USER_BIN_DIRS = (".local/bin", "bin", ".nix-profile/bin")
+
+
+def _resolve_agent_cmd(agent_cmd: list[str], *, path: str | None = None, home: Path | None = None) -> list[str]:
+    """Returns agent_cmd with its executable located, or exits with a message saying how to fix it."""
+    exe = agent_cmd[0]
+    if os.sep in exe or (os.altsep and os.altsep in exe):
+        return agent_cmd
+    search_path = path if path is not None else os.environ.get("PATH", "")
+    if shutil.which(exe, path=search_path):
+        return agent_cmd
+    user_dirs = [(home or Path.home()) / d for d in USER_BIN_DIRS]
+    found = shutil.which(exe, path=os.pathsep.join(str(d) for d in user_dirs))
+    if found:
+        return [found, *agent_cmd[1:]]
+    raise SystemExit(
+        f"Error: ACP agent '{exe}' not found on PATH ({search_path}) "
+        f"or in {', '.join(str(d) for d in user_dirs)}. "
+        "Pass --agent-cmd or set BLENDER_MCP_ACP_AGENT_CMD with the agent's full path."
+    )
 
 
 def _parse_args(argv: list[str] | None = None) -> argparse.Namespace:
@@ -107,6 +131,7 @@ def main(argv: list[str] | None = None) -> int:
         raise SystemExit(f"Error: invalid --agent-cmd: {exc}") from exc
     if not agent_cmd:
         raise SystemExit("Error: --agent-cmd must not be empty.")
+    agent_cmd = _resolve_agent_cmd(agent_cmd)
 
     cfg_overrides: dict[str, object] = {}
     if args.ipc_endpoint is not None:
