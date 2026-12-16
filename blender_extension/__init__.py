@@ -31,11 +31,24 @@ def _start_bridge() -> None:
         if _server is not None:
             _server.broadcast_ctx_changed(rev, ctx)
 
-    _watcher = ContextWatcher(on_change=_on_ctx_changed, max_selected=10)
-    _server = IPCServer(dispatch_fn=dispatch_op, watcher=_watcher)
+    watcher = ContextWatcher(on_change=_on_ctx_changed, max_selected=10)
+    server = IPCServer(dispatch_fn=dispatch_op, watcher=watcher)
+    try:
+        watcher.register()
+        server.start()
+    except Exception:
+        try:
+            server.stop()
+        except Exception:
+            pass
+        try:
+            watcher.unregister()
+        except Exception:
+            pass
+        raise
 
-    _watcher.register()
-    _server.start()
+    _watcher = watcher
+    _server = server
 
 
 def _stop_acp_sidecar() -> None:
@@ -66,9 +79,14 @@ def _find_acp_cli() -> str | None:
     env_bin = os.environ.get("BLENDER_MCP_ACP_BIN")
     if env_bin and Path(env_bin).exists():
         return env_bin
-    repo_venv = Path(__file__).resolve().parent.parent / ".venv" / "bin" / "blender-mcp-acp"
-    if repo_venv.exists():
-        return str(repo_venv)
+    venv_dir = Path(__file__).resolve().parent.parent / ".venv"
+    for candidate in (
+        venv_dir / "bin" / "blender-mcp-acp",
+        venv_dir / "Scripts" / "blender-mcp-acp.exe",
+        venv_dir / "Scripts" / "blender-mcp-acp",
+    ):
+        if candidate.exists():
+            return str(candidate)
     return shutil.which("blender-mcp-acp")
 
 
@@ -106,6 +124,12 @@ def _open_or_start_acp_sidecar() -> str:
     ]
     if info.get("transport") == "unix" and info.get("path"):
         cmd.extend(["--ipc-endpoint", f"unix://{info['path']}"])
+    elif info.get("transport") == "tcp":
+        disc_path = getattr(_server, "discovery_path", None)
+        if disc_path is not None:
+            cmd.extend(["--ipc-endpoint", str(disc_path)])
+        elif info.get("host") and info.get("port"):
+            cmd.extend(["--ipc-endpoint", f"tcp://{info['host']}:{info['port']}"])
 
     blend_path = getattr(bpy.data, "filepath", "")
     if blend_path:

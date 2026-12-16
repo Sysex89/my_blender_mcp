@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import json
 import re
+import sys
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
@@ -48,6 +49,13 @@ class SkillMetadata(StrictModel):
     @field_validator("min_blender", mode="before")
     @classmethod
     def _parse_min_blender(cls, value: Any) -> tuple[int, int]:
+        if isinstance(value, bool):
+            raise ValueError(f"min_blender must be 'major.minor' or [major, minor], got {value!r}")
+        if isinstance(value, int):
+            return (value, 0)
+        if isinstance(value, float):
+            parts = [int(p) for p in str(value).split(".")[:2]]
+            return (parts[0], parts[1] if len(parts) > 1 else 0)
         if isinstance(value, str):
             parts = [int(p) for p in value.strip().split(".")[:2]]
             if len(parts) == 1:
@@ -112,7 +120,11 @@ class SkillRegistry:
             if not directory.exists() or not directory.is_dir():
                 continue
             for md_path in sorted(directory.glob("*.md")):
-                doc = parse_skill_file(md_path)
+                try:
+                    doc = parse_skill_file(md_path)
+                except (OSError, ValueError, yaml.YAMLError) as exc:
+                    print(f"[blender-mcp] skipping invalid skill '{md_path}': {exc}", file=sys.stderr)
+                    continue
                 loaded[doc.meta.id] = doc
 
         alias_map: dict[str, list[str]] = {}
@@ -207,16 +219,20 @@ class SkillRegistry:
             hay_id = doc.meta.id.lower()
             hay_summary = doc.meta.summary.lower()
             aliases = doc.meta.aliases
+            matched_token = False
 
             for tok in tokens:
                 if tok == hay_id or tok in aliases:
                     score += 6
+                    matched_token = True
                 elif any(tok in a for a in aliases) or tok in hay_id:
                     score += 3
+                    matched_token = True
                 elif tok in hay_summary:
                     score += 1
+                    matched_token = True
 
-            if score > 0:
+            if matched_token and score > 0:
                 ranked.append((score, doc.meta.id, doc))
 
         ranked.sort(key=lambda row: (-row[0], row[1]))

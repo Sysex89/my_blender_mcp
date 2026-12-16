@@ -59,6 +59,14 @@ def _is_numeric_vector(seq: list[Any]) -> bool:
     return all(isinstance(x, (int, float)) and not isinstance(x, bool) for x in seq)
 
 
+def _strip_none_recursive(val: Any) -> Any:
+    if isinstance(val, dict):
+        return {k: _strip_none_recursive(v) for k, v in val.items() if v is not None}
+    if isinstance(val, list):
+        return [_strip_none_recursive(x) for x in val]
+    return val
+
+
 class CompactSerializer:
     """Session-scoped response serializer with float quantization and ctx delta collapsing."""
 
@@ -95,7 +103,7 @@ class CompactSerializer:
             payload.pop("data", None)
 
         if not self.opts.enabled:
-            return {k: v for k, v in payload.items() if v is not None}
+            return _strip_none_recursive(payload)
 
         return self._compact_mapping(payload)
 
@@ -200,7 +208,7 @@ class CompactSerializer:
 
         total = len(items)
         limit = self.opts.max_list_items
-        if total > limit:
+        if total > limit and key != "selected":
             sliced = [self._compact_value(x) for x in items[:limit]]
             return {
                 "items": sliced,

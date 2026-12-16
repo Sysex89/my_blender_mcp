@@ -116,13 +116,16 @@ class AgentUndoTransaction:
             return False
 
         if exc_type is None:
+            pushed = False
             try:
                 with window_override():
-                    bpy.ops.ed.undo_push(message=self.label)
+                    res = bpy.ops.ed.undo_push(message=self.label)
+                    pushed = res is None or "FINISHED" in res
             except Exception:
-                pass
-            _AGENT_UNDO_STACK.append(self.label)
-            _AGENT_REDO_STACK.clear()
+                pushed = False
+            if pushed:
+                _AGENT_UNDO_STACK.append(self.label)
+                _AGENT_REDO_STACK.clear()
             return False
 
         if self.rollback_on_error:
@@ -137,6 +140,7 @@ class AgentUndoTransaction:
                     res = bpy.ops.ed.undo()
                     if "FINISHED" in res:
                         self.rolled_back = True
+                        _AGENT_REDO_STACK.clear()
             except Exception:
                 self.rolled_back = False
 
@@ -145,8 +149,27 @@ class AgentUndoTransaction:
                     setattr(exc_val, "rolled_back", True)
                 except Exception:
                     pass
+        else:
+            pushed = False
+            try:
+                with window_override():
+                    res = bpy.ops.ed.undo_push(message=self.label)
+                    pushed = res is None or "FINISHED" in res
+            except Exception:
+                pushed = False
+            if pushed:
+                _AGENT_UNDO_STACK.append(self.label)
+                _AGENT_REDO_STACK.clear()
 
         return False
+
+
+def _normalize_to_object_mode() -> None:
+    if getattr(bpy.context, "mode", "OBJECT") != "OBJECT":
+        try:
+            bpy.ops.object.mode_set("EXEC_DEFAULT", False, mode="OBJECT")
+        except Exception:
+            pass
 
 
 def handle_history_undo(args: dict[str, Any]) -> dict[str, Any]:
@@ -164,6 +187,9 @@ def handle_history_undo(args: dict[str, Any]) -> dict[str, Any]:
             "redo_entries": list(reversed(_AGENT_REDO_STACK[-20:])),
         }
 
+    if steps < 1:
+        raise HandlerError("ERR_VALIDATION", "steps must be >= 1.")
+
     if guard == "disabled":
         raise HandlerError(
             "ERR_UNDO_GUARD",
@@ -171,18 +197,30 @@ def handle_history_undo(args: dict[str, Any]) -> dict[str, Any]:
         )
 
     if action == "undo":
-        if guard == "agent_only" and not allow_user_steps and steps > len(_AGENT_UNDO_STACK):
+        if guard == "agent_only" and steps > len(_AGENT_UNDO_STACK):
             raise HandlerError(
                 "ERR_UNDO_GUARD",
                 f"Requested {steps} undo step(s), but only {len(_AGENT_UNDO_STACK)} agent step(s) are on the stack.",
-                hint="Pass allow_user_steps=true (if server policy allows) or inspect the undo stack first.",
+                hint="Server undo_guard='agent_only' forbids undoing user steps; inspect the undo stack first.",
+            )
+        if guard == "any" and not allow_user_steps and steps > len(_AGENT_UNDO_STACK):
+            raise HandlerError(
+                "ERR_UNDO_GUARD",
+                f"Requested {steps} undo step(s), but only {len(_AGENT_UNDO_STACK)} agent step(s) are on the stack.",
+                hint="Pass allow_user_steps=true (under undo_guard='any') or inspect the undo stack first.",
             )
 
         undone: list[str] = []
         applied = 0
         with window_override():
+            _normalize_to_object_mode()
             for _ in range(steps):
-                res = bpy.ops.ed.undo()
+                if hasattr(bpy.ops.ed.undo, "poll") and not bpy.ops.ed.undo.poll():
+                    break
+                try:
+                    res = bpy.ops.ed.undo()
+                except RuntimeError:
+                    break
                 if "FINISHED" not in res:
                     break
                 applied += 1
@@ -201,17 +239,29 @@ def handle_history_undo(args: dict[str, Any]) -> dict[str, Any]:
         }
 
     if action == "redo":
-        if guard == "agent_only" and not allow_user_steps and steps > len(_AGENT_REDO_STACK):
+        if guard == "agent_only" and steps > len(_AGENT_REDO_STACK):
             raise HandlerError(
                 "ERR_UNDO_GUARD",
                 f"Requested {steps} redo step(s), but only {len(_AGENT_REDO_STACK)} agent redo step(s) are available.",
+            )
+        if guard == "any" and not allow_user_steps and steps > len(_AGENT_REDO_STACK):
+            raise HandlerError(
+                "ERR_UNDO_GUARD",
+                f"Requested {steps} redo step(s), but only {len(_AGENT_REDO_STACK)} agent redo step(s) are available.",
+                hint="Pass allow_user_steps=true (under undo_guard='any') to redo user steps.",
             )
 
         redone: list[str] = []
         applied = 0
         with window_override():
+            _normalize_to_object_mode()
             for _ in range(steps):
-                res = bpy.ops.ed.redo()
+                if hasattr(bpy.ops.ed.redo, "poll") and not bpy.ops.ed.redo.poll():
+                    break
+                try:
+                    res = bpy.ops.ed.redo()
+                except RuntimeError:
+                    break
                 if "FINISHED" not in res:
                     break
                 applied += 1

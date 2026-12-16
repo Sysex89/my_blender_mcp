@@ -78,9 +78,6 @@ def _parent_still_alive(parent_pid: int | None) -> bool:
     if parent_pid is None or parent_pid <= 0:
         return True
     if os.name == "posix":
-        # Immune to PID recycling: if parent died, ppid changes to init/subreaper
-        if os.getppid() != parent_pid:
-            return False
         try:
             os.kill(parent_pid, 0)
             return True
@@ -120,10 +117,15 @@ def main() -> int:
     args = _parse_cli_args(sys.argv)
 
     if args.socket:
+        os.environ.pop("BLENDER_MCP_TCP", None)
         os.environ["BLENDER_MCP_SOCKET"] = args.socket
-    if args.tcp:
+    elif args.tcp:
+        os.environ.pop("BLENDER_MCP_SOCKET", None)
         os.environ["BLENDER_MCP_TCP"] = "1"
         os.environ["BLENDER_MCP_PORT"] = str(args.port)
+    else:
+        os.environ.pop("BLENDER_MCP_TCP", None)
+        os.environ.pop("BLENDER_MCP_SOCKET", None)
     if args.no_global_discovery:
         os.environ["BLENDER_MCP_NO_GLOBAL_DISCOVERY"] = "1"
     if args.workspace_roots:

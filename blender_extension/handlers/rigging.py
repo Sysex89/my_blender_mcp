@@ -27,13 +27,16 @@ def _apply_edit_ops(arm_obj: bpy.types.Object, edit_ops: list[dict[str, Any]]) -
     prev_selected = [o for o in vl.objects if o.select_get()] if vl else []
     summaries: list[dict[str, Any]] = []
 
-    if vl:
-        for o in prev_selected:
-            o.select_set(False)
-        arm_obj.select_set(True)
-        vl.objects.active = arm_obj
-
     try:
+        if vl:
+            try:
+                for o in prev_selected:
+                    o.select_set(False)
+                arm_obj.select_set(True)
+                vl.objects.active = arm_obj
+            except RuntimeError as exc:
+                raise HandlerError("ERR_VALIDATION", f"Cannot select armature '{arm_obj.name}': {exc}") from exc
+
         with window_override():
             bpy.ops.object.mode_set("EXEC_DEFAULT", False, mode="EDIT")
 
@@ -45,9 +48,13 @@ def _apply_edit_ops(arm_obj: bpy.types.Object, edit_ops: list[dict[str, Any]]) -
                 name = step["name"]
                 if name in ebones:
                     raise HandlerError("ERR_VALIDATION", f"Bone '{name}' already exists in '{arm_obj.name}'.")
+                head = Vector(step["head"])
+                tail = Vector(step["tail"])
+                if (tail - head).length_squared <= 1e-12:
+                    raise HandlerError("ERR_VALIDATION", f"Bone '{name}' head and tail cannot coincide.")
                 eb = ebones.new(name)
-                eb.head = Vector(step["head"])
-                eb.tail = Vector(step["tail"])
+                eb.head = head
+                eb.tail = tail
                 eb.roll = math.radians(float(step.get("roll_deg", 0.0)))
                 eb.use_deform = bool(step.get("use_deform", True))
 
@@ -71,6 +78,8 @@ def _apply_edit_ops(arm_obj: bpy.types.Object, edit_ops: list[dict[str, Any]]) -
                     eb.head = Vector(step["head"])
                 if step.get("tail") is not None:
                     eb.tail = Vector(step["tail"])
+                if (eb.tail - eb.head).length_squared <= 1e-12:
+                    raise HandlerError("ERR_VALIDATION", f"Bone '{eb.name}' head and tail cannot coincide.")
                 if step.get("align_roll") is not None:
                     eb.align_roll(_ALIGN_ROLL_MAP[step["align_roll"]])
                 elif step.get("roll_deg") is not None:
@@ -124,10 +133,16 @@ def _apply_edit_ops(arm_obj: bpy.types.Object, edit_ops: list[dict[str, Any]]) -
             with window_override():
                 bpy.ops.object.mode_set("EXEC_DEFAULT", False, mode="OBJECT")
         if vl:
-            arm_obj.select_set(False)
+            try:
+                arm_obj.select_set(False)
+            except RuntimeError:
+                pass
             for o in prev_selected:
                 if o.name in bpy.data.objects:
-                    o.select_set(True)
+                    try:
+                        o.select_set(True)
+                    except RuntimeError:
+                        pass
             if prev_active and prev_active.name in bpy.data.objects:
                 vl.objects.active = prev_active
 
@@ -150,7 +165,7 @@ def _apply_pose_ops(arm_obj: bpy.types.Object, pose_ops: list[dict[str, Any]]) -
             if step.get("loc") is not None:
                 pb.location = Vector(step["loc"])
             if step.get("rot_euler_deg") is not None:
-                if pb.rotation_mode == "QUATERNION":
+                if pb.rotation_mode in ("QUATERNION", "AXIS_ANGLE"):
                     pb.rotation_mode = "XYZ"
                 pb.rotation_euler = compat.euler_deg_to_rad(step["rot_euler_deg"])
             if step.get("rot_quat") is not None:
@@ -197,17 +212,25 @@ def _apply_pose_ops(arm_obj: bpy.types.Object, pose_ops: list[dict[str, Any]]) -
                     con.pole_subtarget = step["pole_subtarget"]
                 con.pole_angle = math.radians(float(step.get("pole_angle_deg", 0.0)))
 
-            elif ctype in ("LIMIT_ROTATION", "LIMIT_LOCATION"):
+            elif ctype == "LIMIT_ROTATION":
                 lo = step.get("limit_min")
                 hi = step.get("limit_max")
-                is_rot = ctype == "LIMIT_ROTATION"
-                conv = math.radians if is_rot else float
+                if lo is not None or hi is not None:
+                    con.use_limit_x = con.use_limit_y = con.use_limit_z = True
+                if lo is not None:
+                    con.min_x, con.min_y, con.min_z = math.radians(lo[0]), math.radians(lo[1]), math.radians(lo[2])
+                if hi is not None:
+                    con.max_x, con.max_y, con.max_z = math.radians(hi[0]), math.radians(hi[1]), math.radians(hi[2])
+
+            elif ctype == "LIMIT_LOCATION":
+                lo = step.get("limit_min")
+                hi = step.get("limit_max")
                 if lo is not None:
                     con.use_min_x = con.use_min_y = con.use_min_z = True
-                    con.min_x, con.min_y, con.min_z = conv(lo[0]), conv(lo[1]), conv(lo[2])
+                    con.min_x, con.min_y, con.min_z = float(lo[0]), float(lo[1]), float(lo[2])
                 if hi is not None:
                     con.use_max_x = con.use_max_y = con.use_max_z = True
-                    con.max_x, con.max_y, con.max_z = conv(hi[0]), conv(hi[1]), conv(hi[2])
+                    con.max_x, con.max_y, con.max_z = float(hi[0]), float(hi[1]), float(hi[2])
 
             summaries.append({"op": op, "bone": pb.name, "constraint": con.name})
 
@@ -246,7 +269,7 @@ def _apply_bind_ops(arm_obj: bpy.types.Object, bind_ops: list[dict[str, Any]]) -
             continue
 
         # Heat/envelope/empty-group skinning requires parent_set with explicit context override
-        with bpy.context.temp_override(
+        with window_override(
             active_object=arm_obj,
             object=arm_obj,
             selected_objects=[mesh_obj, arm_obj],
@@ -286,7 +309,8 @@ def handle_armature_edit(args: dict[str, Any]) -> dict[str, Any]:
     pose_res = _apply_pose_ops(arm_obj, args.get("pose_ops", [])) if args.get("pose_ops") else []
     bind_res = _apply_bind_ops(arm_obj, args.get("bind_ops", [])) if args.get("bind_ops") else []
 
-    bpy.context.view_layer.update()
+    if bpy.context.view_layer:
+        bpy.context.view_layer.update()
     return {
         "name": arm_obj.name,
         "created": created,

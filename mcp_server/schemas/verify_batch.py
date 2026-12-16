@@ -159,7 +159,7 @@ BatchStep = Annotated[
 
 class SceneBatchArgs(MutatingArgs):
     """Executes steps inside one main-thread tick and one AgentUndoTransaction."""
-    steps: list[BatchStep] = Field(min_length=1, max_length=32)
+    steps: list[BatchStep] = Field(min_length=1, max_length=128)
     rollback_on_error: bool = True
 
     @model_validator(mode="after")

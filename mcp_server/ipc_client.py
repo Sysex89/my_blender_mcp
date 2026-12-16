@@ -10,6 +10,7 @@ import struct
 import sys
 import tempfile
 import time
+from collections import deque
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, Awaitable, Callable, Literal
@@ -93,7 +94,10 @@ async def _read_frame(reader: asyncio.StreamReader) -> dict[str, Any]:
     if length == 0 or length > MAX_FRAME_BYTES:
         raise IPCClientError("ERR_INTERNAL", f"Invalid IPC frame length: {length}")
     raw = await reader.readexactly(length)
-    obj = json.loads(raw.decode("utf-8"))
+    try:
+        obj = json.loads(raw.decode("utf-8"))
+    except (UnicodeDecodeError, json.JSONDecodeError) as exc:
+        raise IPCClientError("ERR_INTERNAL", f"Invalid IPC JSON frame: {exc}") from exc
     if not isinstance(obj, dict):
         raise IPCClientError("ERR_INTERNAL", "IPC frame did not decode to a JSON object.")
     return obj
@@ -134,11 +138,24 @@ class BlenderIPCClient:
         self._headless_proc: asyncio.subprocess.Process | None = None
         self._headless_dir: Path | None = None
         self._headless_discovery: Path | None = None
+        self._headless_stderr_lines: deque[str] = deque(maxlen=32)
+        self._headless_stderr_task: asyncio.Task[None] | None = None
 
         # Latest ambient state cache
         self.latest_rev: int = 0
         self.latest_ctx: dict[str, Any] | None = None
         self.blender_version: list[int] | None = None
+
+    @property
+    def resolved_ipc_endpoint(self) -> Path | None:
+        if (
+            self._headless_proc is not None
+            and self._headless_proc.returncode is None
+            and self._headless_discovery is not None
+            and self._headless_discovery.exists()
+        ):
+            return self._headless_discovery
+        return None
 
     @property
     def connected(self) -> bool:
@@ -219,10 +236,6 @@ class BlenderIPCClient:
         undo_label: str | None,
         timeout_s: float,
     ) -> dict[str, Any]:
-        writer = self._writer
-        if writer is None or writer.is_closing():
-            raise IPCClientError("ERR_DISCONNECTED", "Not connected to Blender.")
-
         self._req_counter += 1
         req_id = f"req_{self._req_counter}"
 
@@ -235,14 +248,15 @@ class BlenderIPCClient:
         frame = _encode_frame(envelope)
         loop = asyncio.get_running_loop()
         fut: asyncio.Future[dict[str, Any]] = loop.create_future()
-        self._pending[req_id] = fut
 
         try:
             async with self._write_lock:
-                if self._writer is None or self._writer.is_closing():
-                    raise IPCClientError("ERR_DISCONNECTED", "Socket closed before write.")
-                self._writer.write(frame)
-                await asyncio.wait_for(self._writer.drain(), timeout=self.cfg.connect_timeout_s)
+                writer = self._writer
+                if writer is None or writer.is_closing():
+                    raise IPCClientError("ERR_DISCONNECTED", "Not connected to Blender.")
+                self._pending[req_id] = fut
+                writer.write(frame)
+                await asyncio.wait_for(writer.drain(), timeout=self.cfg.connect_timeout_s)
         except (OSError, asyncio.TimeoutError) as exc:
             self._pending.pop(req_id, None)
             await self._teardown_connection(reason=f"Write failed: {exc}")
@@ -255,12 +269,13 @@ class BlenderIPCClient:
         try:
             resp = await asyncio.wait_for(fut, timeout=timeout_s)
         except asyncio.TimeoutError as exc:
-            self._pending.pop(req_id, None)
             raise IPCClientError(
                 "ERR_TIMEOUT",
                 f"Blender did not respond to '{op}' within {timeout_s:.1f}s.",
                 hint="Check whether a modal operator or heavy render is blocking Blender's main thread.",
             ) from exc
+        finally:
+            self._pending.pop(req_id, None)
 
         self._update_cached_context(resp)
         return resp
@@ -287,7 +302,13 @@ class BlenderIPCClient:
             # If discovery pointed at a dead GUI socket and headless fallback is configured, spawn now
             if self.cfg.ipc_endpoint == "auto" and self.cfg.headless_blender_bin is not None:
                 endpoint = await self._spawn_headless_blender()
-                reader, writer = await self._open_transport(endpoint)
+                try:
+                    reader, writer = await self._open_transport(endpoint)
+                except (OSError, asyncio.TimeoutError) as exc2:
+                    raise IPCClientError(
+                        "ERR_DISCONNECTED",
+                        f"Could not connect to spawned headless Blender ({endpoint.transport}): {exc2}",
+                    ) from exc2
             else:
                 raise IPCClientError(
                     "ERR_DISCONNECTED",
@@ -298,6 +319,30 @@ class BlenderIPCClient:
             if endpoint.transport == "tcp":
                 await self._authenticate_tcp(reader, writer, endpoint.token)
             await self._handshake_ping(reader, writer)
+        except IPCClientError:
+            writer.close()
+            try:
+                await writer.wait_closed()
+            except OSError:
+                pass
+            raise
+        except (
+            OSError,
+            asyncio.TimeoutError,
+            asyncio.IncompleteReadError,
+            json.JSONDecodeError,
+            UnicodeDecodeError,
+            ValueError,
+        ) as exc:
+            writer.close()
+            try:
+                await writer.wait_closed()
+            except OSError:
+                pass
+            raise IPCClientError(
+                "ERR_DISCONNECTED",
+                f"Blender IPC handshake failed ({endpoint.transport}): {exc}",
+            ) from exc
         except Exception:
             writer.close()
             try:
@@ -366,7 +411,19 @@ class BlenderIPCClient:
         writer.write(ping_req)
         await asyncio.wait_for(writer.drain(), timeout=self.cfg.connect_timeout_s)
 
-        resp = await asyncio.wait_for(_read_frame(reader), timeout=self.cfg.connect_timeout_s)
+        deadline = time.monotonic() + self.cfg.connect_timeout_s
+        while True:
+            remaining = deadline - time.monotonic()
+            if remaining <= 0.0:
+                raise asyncio.TimeoutError("Timed out waiting for handshake ping response.")
+            resp = await asyncio.wait_for(_read_frame(reader), timeout=remaining)
+            if resp.get("event") == "ctx_changed":
+                self._update_cached_context(resp)
+                continue
+            if resp.get("id") != "ping_0":
+                continue
+            break
+
         if not resp.get("ok"):
             raise IPCClientError("ERR_INTERNAL", f"Blender ping failed: {resp}")
         data = resp.get("data") or {}
@@ -425,9 +482,15 @@ class BlenderIPCClient:
             candidates.append(primary)
         if runtime.exists():
             # Fall back to newest per-PID discovery file if primary pointer is stale
+            def _safe_mtime(p: Path) -> float:
+                try:
+                    return p.stat().st_mtime
+                except OSError:
+                    return 0.0
+
             per_pid = sorted(
                 (p for p in runtime.glob("blender-mcp-*.json") if p != primary),
-                key=lambda x: x.stat().st_mtime,
+                key=_safe_mtime,
                 reverse=True,
             )
             candidates.extend(per_pid)
@@ -441,29 +504,45 @@ class BlenderIPCClient:
     def _parse_discovery_file(self, path: Path) -> EndpointSpec | None:
         try:
             data = json.loads(path.read_text(encoding="utf-8"))
-        except (OSError, json.JSONDecodeError):
+        except (OSError, json.JSONDecodeError, UnicodeDecodeError):
             return None
 
-        pid = data.get("pid")
-        if not _pid_alive(pid):
+        if not isinstance(data, dict):
             return None
 
-        transport = data.get("transport")
-        if transport == "unix":
-            sock_path = Path(data["path"])
-            if not sock_path.exists():
+        try:
+            pid = data.get("pid")
+            if not _pid_alive(pid):
                 return None
-            return EndpointSpec(transport="unix", path=sock_path, pid=pid)
 
-        if transport == "tcp":
-            return EndpointSpec(
-                transport="tcp",
-                host=data.get("host", "127.0.0.1"),
-                port=int(data["port"]),
-                token=data.get("token"),
-                pid=pid,
-            )
+            transport = data.get("transport")
+            if transport == "unix":
+                sock_path = Path(data["path"])
+                if not sock_path.exists():
+                    return None
+                return EndpointSpec(transport="unix", path=sock_path, pid=pid)
+
+            if transport == "tcp":
+                return EndpointSpec(
+                    transport="tcp",
+                    host=data.get("host", "127.0.0.1"),
+                    port=int(data["port"]),
+                    token=data.get("token"),
+                    pid=pid,
+                )
+        except (OSError, ValueError, TypeError, KeyError, AttributeError):
+            return None
         return None
+
+    async def _drain_headless_stderr(self, stream: asyncio.StreamReader) -> None:
+        try:
+            while True:
+                line = await stream.readline()
+                if not line:
+                    break
+                self._headless_stderr_lines.append(line.decode("utf-8", errors="replace").rstrip("\r\n"))
+        except (asyncio.CancelledError, OSError):
+            pass
 
     async def _spawn_headless_blender(self) -> EndpointSpec:
         await self._stop_headless_blender()
@@ -525,17 +604,27 @@ class BlenderIPCClient:
         self._headless_proc = proc
         self._headless_dir = work_dir
         self._headless_discovery = disc_file
+        self._headless_stderr_lines.clear()
+        if proc.stderr is not None:
+            self._headless_stderr_task = asyncio.create_task(
+                self._drain_headless_stderr(proc.stderr),
+                name="blender-mcp-headless-stderr",
+            )
 
         deadline = time.monotonic() + max(self.cfg.connect_timeout_s, 10.0)
         while time.monotonic() < deadline:
             if proc.returncode is not None:
-                stderr_tail = ""
-                if proc.stderr is not None:
-                    raw_err = await proc.stderr.read()
-                    stderr_tail = raw_err.decode("utf-8", errors="replace").splitlines()[-8:]
+                if self._headless_stderr_task is not None:
+                    try:
+                        await asyncio.wait_for(self._headless_stderr_task, timeout=0.5)
+                    except (asyncio.TimeoutError, asyncio.CancelledError):
+                        pass
+                stderr_tail = "\n".join(self._headless_stderr_lines)
+                code = proc.returncode
+                await self._stop_headless_blender()
                 raise IPCClientError(
                     "ERR_DISCONNECTED",
-                    f"Headless Blender exited early (code {proc.returncode}): {stderr_tail}",
+                    f"Headless Blender exited early (code {code}): {stderr_tail}",
                 )
             if disc_file.exists():
                 spec = self._parse_discovery_file(disc_file)
@@ -559,6 +648,15 @@ class BlenderIPCClient:
             except asyncio.TimeoutError:
                 proc.kill()
                 await proc.wait()
+
+        stderr_task = self._headless_stderr_task
+        self._headless_stderr_task = None
+        if stderr_task is not None:
+            stderr_task.cancel()
+            try:
+                await stderr_task
+            except asyncio.CancelledError:
+                pass
 
         if self._headless_dir is not None and self._headless_dir.exists():
             shutil.rmtree(self._headless_dir, ignore_errors=True)

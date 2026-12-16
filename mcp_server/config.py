@@ -1,9 +1,11 @@
 from __future__ import annotations
 
+import json
+import os
 from pathlib import Path
-from typing import Literal
-from pydantic import Field
-from pydantic_settings import BaseSettings, SettingsConfigDict
+from typing import Annotated, Any, Literal
+from pydantic import Field, field_validator
+from pydantic_settings import BaseSettings, NoDecode, SettingsConfigDict
 
 
 ToolsetName = Literal[
@@ -57,7 +59,7 @@ class ServerConfig(BaseSettings):
         description="Force optimistic concurrency rev check on every mutating call.",
     )
     undo_guard: Literal["agent_only", "any", "disabled"] = "agent_only"
-    workspace_roots: list[Path] = Field(
+    workspace_roots: Annotated[list[Path], NoDecode] = Field(
         default_factory=list,
         description="Strict directory jail for io.transfer. Empty disables io.transfer.",
     )
@@ -103,3 +105,17 @@ class ServerConfig(BaseSettings):
         description="Validate Pydantic schemas and batch bindings without dispatching to Blender.",
     )
     compat_profile_override: Literal["auto", "4.2", "4.5", "5.0", "5.2"] = "auto"
+
+    @field_validator("workspace_roots", mode="before")
+    @classmethod
+    def _parse_workspace_roots(cls, value: Any) -> Any:
+        if isinstance(value, str):
+            raw = value.strip()
+            if not raw:
+                return []
+            if raw.startswith("["):
+                parsed = json.loads(raw)
+                if isinstance(parsed, list):
+                    return [Path(str(p)) for p in parsed if str(p).strip()]
+            return [Path(p.strip()) for p in raw.split(os.pathsep) if p.strip()]
+        return value

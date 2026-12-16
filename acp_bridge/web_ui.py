@@ -6,6 +6,7 @@ import secrets
 from collections.abc import AsyncIterator
 from contextlib import asynccontextmanager
 from typing import Any
+from urllib.parse import urlparse
 
 from starlette.applications import Starlette
 from starlette.requests import Request
@@ -251,6 +252,8 @@ SIDECAR_HTML = r"""<!DOCTYPE html>
   let ws = null;
   let currentAssistantEl = null;
   let currentThoughtEl = null;
+  let isTurnActive = false;
+  let lastBlenderVersion = null;
   const toolCards = new Map();
   const permQueue = [];
 
@@ -259,25 +262,31 @@ SIDECAR_HTML = r"""<!DOCTYPE html>
   }
 
   function setTurnActive(active) {
+    isTurnActive = !!active;
     btnSend.style.display = active ? "none" : "inline-block";
     btnCancel.style.display = active ? "inline-block" : "none";
     statusText.textContent = active ? "Agent working..." : "Ready";
   }
 
   function renderCtx(connected, rev, ctx, version) {
+    if (Array.isArray(version)) lastBlenderVersion = version;
+    const shownVersion = Array.isArray(version) ? version : lastBlenderVersion;
     blenderDot.classList.toggle("ok", !!connected);
     ctxBar.innerHTML = "";
     const addPill = (label, val) => {
       const s = document.createElement("span");
       s.className = "pill";
-      s.innerHTML = `${label}: <strong>${escapeHtml(String(val))}</strong>`;
+      s.textContent = `${label}: `;
+      const st = document.createElement("strong");
+      st.textContent = String(val);
+      s.appendChild(st);
       ctxBar.appendChild(s);
     };
     if (!connected) {
       addPill("Blender", "disconnected");
       return;
     }
-    if (Array.isArray(version)) addPill("Blender", version.join("."));
+    if (Array.isArray(shownVersion)) addPill("Blender", shownVersion.join("."));
     addPill("rev", rev ?? 0);
     if (ctx) {
       if (ctx.mode) addPill("mode", ctx.mode);
@@ -289,16 +298,33 @@ SIDECAR_HTML = r"""<!DOCTYPE html>
     }
   }
 
-  function escapeHtml(s) {
-    return s.replace(/[&<>"']/g, c => ({ "&":"&amp;","<":"&lt;",">":"&gt;",'"':"&quot;","'":"&#39;" }[c]));
+  function createSafeImage(mimeType, dataB64) {
+    if (typeof dataB64 !== "string" || !/^[A-Za-z0-9+/=]+$/.test(dataB64)) return null;
+    const safeMime = (typeof mimeType === "string" && /^image\/(webp|png|jpeg|gif)$/i.test(mimeType))
+      ? mimeType
+      : "image/webp";
+    const img = document.createElement("img");
+    img.className = "vp-thumb";
+    img.src = `data:${safeMime};base64,${dataB64}`;
+    return img;
   }
 
-  function appendMessage(kind, text, extraHtml = "") {
+  function appendMessage(kind, text, viewportPreview = null) {
     currentAssistantEl = null;
     currentThoughtEl = null;
     const div = document.createElement("div");
     div.className = `msg ${kind}`;
-    div.innerHTML = `<div class="msg-label">${escapeHtml(kind)}</div><div>${escapeHtml(text)}</div>${extraHtml}`;
+    const labelEl = document.createElement("div");
+    labelEl.className = "msg-label";
+    labelEl.textContent = String(kind);
+    const bodyEl = document.createElement("div");
+    bodyEl.textContent = String(text ?? "");
+    div.appendChild(labelEl);
+    div.appendChild(bodyEl);
+    if (viewportPreview && viewportPreview.data_b64) {
+      const img = createSafeImage(viewportPreview.mime_type, viewportPreview.data_b64);
+      if (img) div.appendChild(img);
+    }
     timeline.appendChild(div);
     scrollBottom();
     return div;
@@ -354,22 +380,22 @@ SIDECAR_HTML = r"""<!DOCTYPE html>
         timeline.appendChild(card);
         toolCards.set(id, card);
       }
-      const title = update.title || update.name || id;
+      const title = update.title || update.name || card.dataset.title || id;
+      card.dataset.title = title;
       const status = update.status || (kind === "tool_call" ? "running" : "updated");
       card.querySelector("summary").textContent = `[${status}] ${title}`;
       const body = card.querySelector(".tc-body");
-      const raw = update.rawOutput || update.rawInput || update.content;
+      const raw = update.rawOutput ?? update.rawInput ?? update.content;
       if (raw !== undefined) {
         body.innerHTML = "";
         // Render any inline image blocks (e.g. viewport.capture)
         if (Array.isArray(update.content)) {
           for (const block of update.content) {
+            if (!block) continue;
             const inner = block.content || block;
             if (inner && inner.type === "image" && inner.data) {
-              const img = document.createElement("img");
-              img.className = "vp-thumb";
-              img.src = `data:${inner.mimeType || "image/webp"};base64,${inner.data}`;
-              body.appendChild(img);
+              const img = createSafeImage(inner.mimeType || "image/webp", inner.data);
+              if (img) body.appendChild(img);
             }
           }
         }
@@ -392,7 +418,9 @@ SIDECAR_HTML = r"""<!DOCTYPE html>
     currentThoughtEl = null;
     const row = document.createElement("div");
     row.className = "turn-footer";
-    row.innerHTML = `<span>Turn complete (${escapeHtml(ev.stop_reason || "end_turn")}) • rev ${ev.blender_rev ?? 0}</span>`;
+    const span = document.createElement("span");
+    span.textContent = `Turn complete (${ev.stop_reason || "end_turn"}) • rev ${ev.blender_rev ?? 0}`;
+    row.appendChild(span);
     if (ev.undo_steps_added && ev.undo_steps_added > 0) {
       const b = document.createElement("button");
       b.textContent = `Undo Turn (${ev.undo_steps_added})`;
@@ -458,10 +486,7 @@ SIDECAR_HTML = r"""<!DOCTYPE html>
         setTurnActive(!!ev.turn_active);
         for (const item of (ev.timeline || [])) {
           if (item.kind === "user") {
-            const vp = item.viewport_attached
-              ? `<img class="vp-thumb" src="data:${item.viewport_attached.mime_type};base64,${item.viewport_attached.data_b64}" />`
-              : "";
-            appendMessage("user", item.text, vp);
+            appendMessage("user", item.text, item.viewport_attached || null);
           } else if (item.kind === "acp_update") {
             handleAcpUpdate(item.update || {});
           } else if (item.kind === "turn_meta") {
@@ -474,15 +499,13 @@ SIDECAR_HTML = r"""<!DOCTYPE html>
         for (const p of (ev.pending_permissions || [])) permQueue.push(p);
         renderPermBar();
       } else if (ev.type === "blender_ctx") {
-        renderCtx(ev.blender_connected, ev.blender_rev, ev.blender_ctx);
+        renderCtx(ev.blender_connected, ev.blender_rev, ev.blender_ctx, ev.blender_version);
       } else if (ev.type === "timeline_item") {
         const item = ev.item;
         if (item.kind === "user") {
-          const vp = item.viewport_attached
-            ? `<img class="vp-thumb" src="data:${item.viewport_attached.mime_type};base64,${item.viewport_attached.data_b64}" />`
-            : "";
-          appendMessage("user", item.text, vp);
+          appendMessage("user", item.text, item.viewport_attached || null);
         } else if (item.kind === "error") {
+          setTurnActive(false);
           appendMessage("error", item.message || "Error");
         }
       } else if (ev.type === "acp_update") {
@@ -498,8 +521,14 @@ SIDECAR_HTML = r"""<!DOCTYPE html>
       } else if (ev.type === "permission_request") {
         permQueue.push(ev);
         renderPermBar();
+      } else if (ev.type === "permission_resolved") {
+        const idx = permQueue.findIndex(p => p.perm_id === ev.perm_id);
+        if (idx !== -1) {
+          permQueue.splice(idx, 1);
+          renderPermBar();
+        }
       } else if (ev.type === "blender_undo") {
-        renderCtx(true, ev.blender_rev, ev.blender_ctx);
+        renderCtx(true, ev.blender_rev, ev.blender_ctx, ev.blender_version);
         appendMessage(ev.ok ? "system" : "error", ev.ok ? `Undid ${ev.steps} step(s) in Blender.` : `Undo failed: ${ev.error && ev.error.message}`);
       } else if (ev.type === "error") {
         setTurnActive(false);
@@ -509,6 +538,8 @@ SIDECAR_HTML = r"""<!DOCTYPE html>
   }
 
   function submitPrompt() {
+    if (isTurnActive) return;
+    if (!ws || ws.readyState !== WebSocket.OPEN) return;
     const text = promptInput.value.trim();
     if (!text) return;
     promptInput.value = "";
@@ -544,24 +575,51 @@ def create_sidecar_app(
     *,
     auth_token: str | None = None,
     manage_lifespan: bool = True,
+    allow_unauthenticated: bool = False,
 ) -> tuple[Starlette, str]:
     """Creates the Starlette ASGI app serving the Blender ACP Sidecar UI & WebSocket."""
-    token = auth_token if auth_token is not None else secrets.token_urlsafe(24)
+    if auth_token is not None:
+        if auth_token == "" and not allow_unauthenticated:
+            raise ValueError("auth_token must not be empty unless allow_unauthenticated=True.")
+        token = auth_token
+    else:
+        token = "" if allow_unauthenticated else secrets.token_urlsafe(24)
 
     def _authorized(provided: str | None) -> bool:
         if not token:
-            return True
+            return bool(allow_unauthenticated)
         if not provided:
             return False
         return hmac.compare_digest(provided, token)
 
     def _extract_token(request: Request | WebSocket) -> str | None:
+        auth_hdr = request.headers.get("authorization")
+        if auth_hdr and auth_hdr.lower().startswith("bearer "):
+            bearer = auth_hdr[7:].strip()
+            if bearer:
+                return bearer
         return request.query_params.get("token") or request.headers.get("x-bridge-token")
+
+    def _origin_allowed(websocket: WebSocket) -> bool:
+        origin = websocket.headers.get("origin")
+        if not origin:
+            return True
+        parsed = urlparse(origin)
+        if parsed.scheme not in ("http", "https") or not parsed.hostname:
+            return False
+        origin_host = parsed.hostname.lower()
+        req_host_hdr = (websocket.headers.get("host") or "").strip().lower()
+        req_host = req_host_hdr.split(":", 1)[0] if not req_host_hdr.startswith("[") else req_host_hdr.split("]", 1)[0].lstrip("[")
+        return origin_host == req_host or origin_host in ("127.0.0.1", "localhost", "::1")
 
     @asynccontextmanager
     async def _lifespan(_app: Starlette) -> AsyncIterator[None]:
         if manage_lifespan:
-            await manager.start()
+            try:
+                await manager.start()
+            except Exception:
+                await manager.close()
+                raise
         try:
             yield
         finally:
@@ -591,6 +649,9 @@ def create_sidecar_app(
         if not _authorized(_extract_token(websocket)):
             await websocket.close(code=4401)
             return
+        if not _origin_allowed(websocket):
+            await websocket.close(code=4403)
+            return
 
         await websocket.accept()
         send_lock = asyncio.Lock()
@@ -599,13 +660,24 @@ def create_sidecar_app(
             async with send_lock:
                 await websocket.send_json(event)
 
+        async def _safe_send_error(message: str) -> None:
+            try:
+                await _sink({"type": "error", "message": message})
+            except Exception:
+                pass
+
         manager.subscribe(_sink)
         prompt_tasks: set[asyncio.Task[Any]] = set()
 
         try:
             await _sink(manager.snapshot_state())
             while True:
-                msg = await websocket.receive_json()
+                try:
+                    msg = await websocket.receive_json()
+                except WebSocketDisconnect:
+                    raise
+                except Exception:
+                    continue
                 if not isinstance(msg, dict):
                     continue
                 mtype = msg.get("type")
@@ -626,8 +698,11 @@ def create_sidecar_app(
                                 include_context=p_ctx,
                                 include_viewport=p_vp,
                             )
-                        except (ACPError, ValueError) as exc:
-                            await _sink({"type": "error", "message": str(exc)})
+                        except ACPError:
+                            # send_prompt already broadcast a timeline_item error to all tabs
+                            pass
+                        except Exception as exc:
+                            await _safe_send_error(str(exc))
 
                     task = asyncio.create_task(_run_prompt())
                     prompt_tasks.add(task)
@@ -642,20 +717,27 @@ def create_sidecar_app(
                     )
 
                 elif mtype == "cancel":
-                    await manager.cancel_turn()
+                    try:
+                        await manager.cancel_turn()
+                    except Exception as exc:
+                        await _safe_send_error(str(exc))
 
                 elif mtype == "undo":
-                    steps = int(msg.get("steps", 1))
+                    try:
+                        steps = int(msg.get("steps", 1))
+                    except (TypeError, ValueError):
+                        await _safe_send_error("Invalid undo step count.")
+                        continue
                     try:
                         await manager.undo_steps(steps)
                     except Exception as exc:
-                        await _sink({"type": "error", "message": str(exc)})
+                        await _safe_send_error(str(exc))
 
                 elif mtype == "new_session":
                     try:
                         await manager.new_session()
                     except Exception as exc:
-                        await _sink({"type": "error", "message": str(exc)})
+                        await _safe_send_error(str(exc))
 
         except WebSocketDisconnect:
             pass

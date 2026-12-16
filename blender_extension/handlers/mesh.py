@@ -18,99 +18,144 @@ def handle_mesh_create(args: dict[str, Any]) -> dict[str, Any]:
 
     mesh = bpy.data.meshes.new(name=name)
     bm = bmesh.new()
+    obj: bpy.types.Object | None = None
     try:
-        if primitive == "box":
-            dx, dy, dz = spec.get("dims", (1.0, 1.0, 1.0))
-            bmesh.ops.create_cube(bm, size=1.0)
-            bmesh.ops.scale(bm, vec=(dx, dy, dz), verts=list(bm.verts))
+        try:
+            if primitive == "box":
+                dx, dy, dz = (float(v) for v in spec.get("dims", (1.0, 1.0, 1.0)))
+                if dx <= 0.0 or dy <= 0.0 or dz <= 0.0:
+                    raise HandlerError("ERR_VALIDATION", "Box dims must be strictly positive.")
+                bmesh.ops.create_cube(bm, size=1.0)
+                bmesh.ops.scale(bm, vec=(dx, dy, dz), verts=list(bm.verts))
 
-        elif primitive == "cylinder":
-            r = float(spec.get("radius", 0.5))
-            bmesh.ops.create_cone(
-                bm,
-                cap_ends=bool(spec.get("cap_ends", True)),
-                cap_tris=False,
-                segments=int(spec.get("segments", 32)),
-                radius1=r,
-                radius2=r,
-                depth=float(spec.get("depth", 1.0)),
-            )
+            elif primitive == "cylinder":
+                r = float(spec.get("radius", 0.5))
+                bmesh.ops.create_cone(
+                    bm,
+                    cap_ends=bool(spec.get("cap_ends", True)),
+                    cap_tris=False,
+                    segments=int(spec.get("segments", 32)),
+                    radius1=r,
+                    radius2=r,
+                    depth=float(spec.get("depth", 1.0)),
+                )
 
-        elif primitive == "cone":
-            bmesh.ops.create_cone(
-                bm,
-                cap_ends=bool(spec.get("cap_ends", True)),
-                cap_tris=False,
-                segments=int(spec.get("segments", 32)),
-                radius1=float(spec.get("radius1", 0.5)),
-                radius2=float(spec.get("radius2", 0.0)),
-                depth=float(spec.get("depth", 1.0)),
-            )
+            elif primitive == "cone":
+                bmesh.ops.create_cone(
+                    bm,
+                    cap_ends=bool(spec.get("cap_ends", True)),
+                    cap_tris=False,
+                    segments=int(spec.get("segments", 32)),
+                    radius1=float(spec.get("radius1", 0.5)),
+                    radius2=float(spec.get("radius2", 0.0)),
+                    depth=float(spec.get("depth", 1.0)),
+                )
 
-        elif primitive == "uv_sphere":
-            bmesh.ops.create_uvsphere(
-                bm,
-                u_segments=int(spec.get("segments", 32)),
-                v_segments=int(spec.get("rings", 16)),
-                radius=float(spec.get("radius", 0.5)),
-            )
+            elif primitive == "uv_sphere":
+                bmesh.ops.create_uvsphere(
+                    bm,
+                    u_segments=int(spec.get("segments", 32)),
+                    v_segments=int(spec.get("rings", 16)),
+                    radius=float(spec.get("radius", 0.5)),
+                )
 
-        elif primitive == "ico_sphere":
-            bmesh.ops.create_icosphere(
-                bm,
-                subdivisions=int(spec.get("subdivisions", 2)),
-                radius=float(spec.get("radius", 0.5)),
-            )
+            elif primitive == "ico_sphere":
+                bmesh.ops.create_icosphere(
+                    bm,
+                    subdivisions=int(spec.get("subdivisions", 2)),
+                    radius=float(spec.get("radius", 0.5)),
+                )
 
-        elif primitive == "grid":
-            sx = float(spec.get("size_x", 1.0))
-            sy = float(spec.get("size_y", 1.0))
-            bmesh.ops.create_grid(
-                bm,
-                x_segments=int(spec.get("x_subdivisions", 1)),
-                y_segments=int(spec.get("y_subdivisions", 1)),
-                size=0.5,
-            )
-            bmesh.ops.scale(bm, vec=(sx, sy, 1.0), verts=list(bm.verts))
+            elif primitive == "grid":
+                sx = float(spec.get("size_x", 1.0))
+                sy = float(spec.get("size_y", 1.0))
+                bmesh.ops.create_grid(
+                    bm,
+                    x_segments=int(spec.get("x_subdivisions", 1)),
+                    y_segments=int(spec.get("y_subdivisions", 1)),
+                    size=0.5,
+                )
+                bmesh.ops.scale(bm, vec=(sx, sy, 1.0), verts=list(bm.verts))
 
-        elif primitive == "raw_indexed":
-            verts_in = spec["vertices"]
-            faces_in = spec["faces"]
-            edges_in = spec.get("edges", [])
-            mesh.from_pydata(verts_in, edges_in, faces_in)
-            mesh.validate(verbose=False)
-            bm.from_mesh(mesh)
-            if spec.get("recalc_normals", True) and bm.faces:
-                bmesh.ops.recalc_face_normals(bm, faces=list(bm.faces))
+            elif primitive == "raw_indexed":
+                verts_in = spec["vertices"]
+                faces_in = spec["faces"]
+                edges_in = spec.get("edges", [])
+                n_verts = len(verts_in)
+                for f_idx, face in enumerate(faces_in):
+                    if len(face) < 3:
+                        raise HandlerError(
+                            "ERR_VALIDATION",
+                            f"raw_indexed face {f_idx} has {len(face)} vertices; minimum is 3.",
+                        )
+                    for vi in face:
+                        if vi < 0 or vi >= n_verts:
+                            raise HandlerError(
+                                "ERR_VALIDATION",
+                                f"raw_indexed face {f_idx} vertex index {vi} out of range (0..{n_verts - 1}).",
+                            )
+                for e_idx, edge in enumerate(edges_in):
+                    if len(edge) != 2 or any(vi < 0 or vi >= n_verts for vi in edge):
+                        raise HandlerError(
+                            "ERR_VALIDATION",
+                            f"raw_indexed edge {e_idx} has invalid vertex indices for {n_verts} vertices.",
+                        )
+                mesh.from_pydata(verts_in, edges_in, faces_in)
+                mesh.validate(verbose=False)
+                bm.from_mesh(mesh)
+                if spec.get("recalc_normals", True) and bm.faces:
+                    bmesh.ops.recalc_face_normals(bm, faces=list(bm.faces))
 
-        else:
-            raise HandlerError("ERR_VALIDATION", f"Unknown mesh primitive '{primitive}'.")
+            else:
+                raise HandlerError("ERR_VALIDATION", f"Unknown mesh primitive '{primitive}'.")
 
-        bm.normal_update()
-        bm.to_mesh(mesh)
-        vert_count = len(bm.verts)
-        edge_count = len(bm.edges)
-        face_count = len(bm.faces)
-    finally:
-        bm.free()
+            bm.normal_update()
+            bm.to_mesh(mesh)
+            vert_count = len(bm.verts)
+            edge_count = len(bm.edges)
+            face_count = len(bm.faces)
+        finally:
+            bm.free()
 
-    obj = bpy.data.objects.new(name=name, object_data=mesh)
-    obj.location = Vector(args.get("loc", (0.0, 0.0, 0.0)))
-    obj.rotation_euler = compat.euler_deg_to_rad(args.get("rot_euler_deg", (0.0, 0.0, 0.0)))
-    col = compat.link_object(obj, args.get("collection"))
+        obj = bpy.data.objects.new(name=name, object_data=mesh)
+        obj.location = Vector(args.get("loc", (0.0, 0.0, 0.0)))
+        obj.rotation_euler = compat.euler_deg_to_rad(args.get("rot_euler_deg", (0.0, 0.0, 0.0)))
+        col = compat.link_object(obj, args.get("collection"))
 
-    compat.set_shading(
-        obj,
-        mode=args.get("shading", "flat"),
-        angle_deg=float(args.get("smooth_angle_deg", 30.0)),
-    )
+        compat.set_shading(
+            obj,
+            mode=args.get("shading", "flat"),
+            angle_deg=float(args.get("smooth_angle_deg", 30.0)),
+        )
 
-    vl = bpy.context.view_layer
-    if vl:
-        for o in vl.objects:
-            o.select_set(False)
-        obj.select_set(True)
-        vl.objects.active = obj
+        vl = bpy.context.view_layer
+        if vl:
+            prev_active = vl.objects.active
+            prev_selected = [o for o in vl.objects if o.select_get()]
+            try:
+                for o in prev_selected:
+                    o.select_set(False)
+                obj.select_set(True)
+                vl.objects.active = obj
+            except RuntimeError as exc:
+                for o in vl.objects:
+                    try:
+                        o.select_set(False)
+                    except RuntimeError:
+                        pass
+                for o in prev_selected:
+                    if o.name in bpy.data.objects:
+                        try:
+                            o.select_set(True)
+                        except RuntimeError:
+                            pass
+                vl.objects.active = prev_active
+                raise HandlerError("ERR_VALIDATION", f"Cannot select created object '{obj.name}': {exc}") from exc
+            vl.update()
+    except Exception:
+        if obj is None and mesh.users == 0:
+            bpy.data.meshes.remove(mesh)
+        raise
 
     return {
         "name": obj.name,
@@ -211,13 +256,12 @@ def _select_elements(
 def _elems_to_verts(domain: str, elems: list[Any]) -> list[bmesh.types.BMVert]:
     if domain == "VERT":
         return list(elems)
-    seen: set[int] = set()
+    seen: set[bmesh.types.BMVert] = set()
     verts: list[bmesh.types.BMVert] = []
     for elem in elems:
         for v in elem.verts:
-            vid = id(v)
-            if vid not in seen:
-                seen.add(vid)
+            if v not in seen:
+                seen.add(v)
                 verts.append(v)
     return verts
 
@@ -225,21 +269,20 @@ def _elems_to_verts(domain: str, elems: list[Any]) -> list[bmesh.types.BMVert]:
 def _elems_to_edges(domain: str, elems: list[Any]) -> list[bmesh.types.BMEdge]:
     if domain == "EDGE":
         return list(elems)
-    seen: set[int] = set()
+    seen: set[bmesh.types.BMEdge] = set()
     edges: list[bmesh.types.BMEdge] = []
     if domain == "FACE":
         for f in elems:
             for e in f.edges:
-                eid = id(e)
-                if eid not in seen:
-                    seen.add(eid)
+                if e not in seen:
+                    seen.add(e)
                     edges.append(e)
     elif domain == "VERT":
         vset = set(elems)
         for v in elems:
             for e in v.link_edges:
-                if e.other_vert(v) in vset and id(e) not in seen:
-                    seen.add(id(e))
+                if e.other_vert(v) in vset and e not in seen:
+                    seen.add(e)
                     edges.append(e)
     return edges
 
@@ -327,18 +370,23 @@ def handle_mesh_edit_bmesh(args: dict[str, Any]) -> dict[str, Any]:
                 op_summaries.append({"op": op, "matched": len(geom), "created_faces": len(res.get("faces", []))})
 
             elif op == "bisect":
+                plane_no = Vector(step["plane_no"])
+                if plane_no.length_squared <= 1e-12:
+                    raise HandlerError("ERR_VALIDATION", "bisect plane_no cannot be zero vector.")
+                clear_inner = bool(step.get("clear_inner", False))
+                clear_outer = bool(step.get("clear_outer", False))
                 geom = list(bm.verts) + list(bm.edges) + list(bm.faces)
                 res = bmesh.ops.bisect_plane(
                     bm,
                     geom=geom,
                     plane_co=Vector(step["plane_co"]),
-                    plane_no=Vector(step["plane_no"]).normalized(),
-                    clear_inner=bool(step.get("clear_inner", False)),
-                    clear_outer=bool(step.get("clear_outer", False)),
+                    plane_no=plane_no.normalized(),
+                    clear_inner=clear_inner,
+                    clear_outer=clear_outer,
                 )
                 cut_edges = [g for g in res["geom_cut"] if isinstance(g, bmesh.types.BMEdge)]
                 filled = 0
-                if step.get("fill", True) and cut_edges:
+                if step.get("fill", True) and (clear_inner or clear_outer) and cut_edges:
                     fill_res = bmesh.ops.triangle_fill(bm, use_beauty=True, edges=cut_edges)
                     filled = len(fill_res.get("geom", []))
                 op_summaries.append({"op": op, "cut_edges": len(cut_edges), "filled_geom": filled})

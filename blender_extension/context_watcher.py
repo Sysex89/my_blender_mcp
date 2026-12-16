@@ -40,7 +40,10 @@ def _collect_view3d_snapshot() -> dict[str, Any] | None:
             persp = getattr(r3d, "view_perspective", "PERSP")
             if persp not in ("PERSP", "ORTHO", "CAMERA"):
                 persp = "PERSP"
-            view_mat = r3d.view_matrix.inverted()
+            try:
+                view_mat = r3d.view_matrix.inverted()
+            except ValueError:
+                return None
             return {
                 "persp": persp,
                 "loc": _vec3(view_mat.translation),
@@ -72,6 +75,16 @@ class ContextWatcher:
         self._registered: bool = False
         self._msgbus_owner = object()
 
+        persistent = getattr(getattr(bpy.app, "handlers", None), "persistent", None)
+
+        def _wrap_persistent(fn: Callable[..., Any]) -> Callable[..., Any]:
+            return persistent(fn) if callable(persistent) else fn
+
+        self._depsgraph_cb = _wrap_persistent(lambda _scene=None, _depsgraph=None: self._on_depsgraph(_scene, _depsgraph))
+        self._undo_redo_cb = _wrap_persistent(lambda _scene=None: self._on_undo_redo(_scene))
+        self._load_post_cb = _wrap_persistent(lambda _filepath=None: self._on_load_post(_filepath))
+        self._msgbus_cb = _wrap_persistent(lambda: self._mark_dirty())
+
     @property
     def rev(self) -> int:
         return self._rev
@@ -85,10 +98,10 @@ class ContextWatcher:
         self.refresh(notify=False)
 
         # App handlers
-        self._append_handler(bpy.app.handlers.depsgraph_update_post, self._on_depsgraph)
-        self._append_handler(bpy.app.handlers.undo_post, self._on_undo_redo)
-        self._append_handler(bpy.app.handlers.redo_post, self._on_undo_redo)
-        self._append_handler(bpy.app.handlers.load_post, self._on_load_post)
+        self._append_handler(bpy.app.handlers.depsgraph_update_post, self._depsgraph_cb)
+        self._append_handler(bpy.app.handlers.undo_post, self._undo_redo_cb)
+        self._append_handler(bpy.app.handlers.redo_post, self._undo_redo_cb)
+        self._append_handler(bpy.app.handlers.load_post, self._load_post_cb)
 
         # Msgbus subscriptions for UI interactions (selection, mode, frame)
         if hasattr(bpy, "msgbus"):
@@ -98,12 +111,21 @@ class ContextWatcher:
                 (bpy.types.Scene, "frame_current"),
             ):
                 try:
-                    bpy.msgbus.subscribe_rna(
-                        key=key,
-                        owner=self._msgbus_owner,
-                        args=(),
-                        notify=self._mark_dirty,
-                    )
+                    try:
+                        bpy.msgbus.subscribe_rna(
+                            key=key,
+                            owner=self._msgbus_owner,
+                            args=(),
+                            notify=self._msgbus_cb,
+                            options={"PERSISTENT"},
+                        )
+                    except TypeError:
+                        bpy.msgbus.subscribe_rna(
+                            key=key,
+                            owner=self._msgbus_owner,
+                            args=(),
+                            notify=self._msgbus_cb,
+                        )
                 except Exception:
                     pass
 
@@ -112,10 +134,10 @@ class ContextWatcher:
             return
         self._registered = False
 
-        self._remove_handler(bpy.app.handlers.depsgraph_update_post, self._on_depsgraph)
-        self._remove_handler(bpy.app.handlers.undo_post, self._on_undo_redo)
-        self._remove_handler(bpy.app.handlers.redo_post, self._on_undo_redo)
-        self._remove_handler(bpy.app.handlers.load_post, self._on_load_post)
+        self._remove_handler(bpy.app.handlers.depsgraph_update_post, self._depsgraph_cb)
+        self._remove_handler(bpy.app.handlers.undo_post, self._undo_redo_cb)
+        self._remove_handler(bpy.app.handlers.redo_post, self._undo_redo_cb)
+        self._remove_handler(bpy.app.handlers.load_post, self._load_post_cb)
 
         if hasattr(bpy, "msgbus"):
             try:
@@ -172,8 +194,9 @@ class ContextWatcher:
 
     def _collect_state(self) -> dict[str, Any]:
         scene = getattr(bpy.context, "scene", None)
-        if scene is None and len(bpy.data.scenes) > 0:
-            scene = bpy.data.scenes[0]
+        scenes = getattr(bpy.data, "scenes", None)
+        if scene is None and scenes is not None and len(scenes) > 0:
+            scene = scenes[0]
 
         vl = getattr(bpy.context, "view_layer", None)
         if vl is None and scene is not None and len(scene.view_layers) > 0:
@@ -185,7 +208,13 @@ class ContextWatcher:
         selected_names: list[str] = []
         if vl is not None:
             active_obj = vl.objects.active
-            selected_names = [o.name for o in vl.objects if o.select_get()]
+            for o in vl.objects:
+                try:
+                    is_sel = o.select_get(view_layer=vl)
+                except TypeError:
+                    is_sel = o.select_get()
+                if is_sel:
+                    selected_names.append(o.name)
 
         active_summary: dict[str, Any] | None = None
         if active_obj is not None:
@@ -194,7 +223,7 @@ class ContextWatcher:
                 "type": active_obj.type,
                 "dims": _vec3(active_obj.dimensions),
                 "loc": _vec3(active_obj.location),
-                "scale_applied": compat.check_applied_scale(active_obj),
+                "scale_applied": compat.is_scale_applied(active_obj),
             }
 
         active_col_name: str | None = None
@@ -214,7 +243,11 @@ class ContextWatcher:
             us = getattr(scene.unit_settings, "system", "METRIC")
             unit_system = us if us in ("NONE", "METRIC", "IMPERIAL") else "METRIC"
             raw_scale = float(getattr(scene.unit_settings, "scale_length", 1.0) or 1.0)
-            unit_scale = _r4(raw_scale) if raw_scale > 0.0 else 1.0
+            if raw_scale > 0.0:
+                rounded = _r4(raw_scale)
+                unit_scale = rounded if rounded > 0.0 else raw_scale
+            else:
+                unit_scale = 1.0
 
         return {
             "mode": mode,

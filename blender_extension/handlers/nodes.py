@@ -38,7 +38,8 @@ def _sync_interface_sockets(
             existing[key] = sock
 
         if spec.get("default_value") is not None and hasattr(sock, "default_value"):
-            sock.default_value = compat.coerce_socket_value(spec["socket_type"], spec["default_value"])
+            coerced = compat.coerce_socket_value(spec["socket_type"], spec["default_value"])
+            sock.default_value = coerced
         if spec.get("min_value") is not None and hasattr(sock, "min_value"):
             sock.min_value = spec["min_value"]
         if spec.get("max_value") is not None and hasattr(sock, "max_value"):
@@ -48,6 +49,14 @@ def _sync_interface_sockets(
     return written
 
 
+def _promote_rgba(raw: Any) -> tuple[float, float, float, float]:
+    if not isinstance(raw, (list, tuple)) or len(raw) not in (3, 4):
+        raise HandlerError("ERR_VALIDATION", f"ColorRamp stop color must have 3 or 4 components, got {raw!r}.")
+    if len(raw) == 3:
+        return (float(raw[0]), float(raw[1]), float(raw[2]), 1.0)
+    return (float(raw[0]), float(raw[1]), float(raw[2]), float(raw[3]))
+
+
 def _apply_node_prop(node: bpy.types.Node, prop_name: str, value: Any) -> None:
     # Handle nested ColorRamp stops declaratively: props={"color_ramp_elements": [[pos, [r,g,b,a]], ...]}
     if prop_name == "color_ramp_elements" and hasattr(node, "color_ramp"):
@@ -55,12 +64,24 @@ def _apply_node_prop(node: bpy.types.Node, prop_name: str, value: Any) -> None:
         elems = cr.elements
         if not isinstance(value, list) or len(value) < 2:
             raise HandlerError("ERR_VALIDATION", "color_ramp_elements requires at least 2 [pos, rgba] entries.")
+        parsed: list[tuple[float, tuple[float, float, float, float]]] = []
+        for entry in value:
+            if not isinstance(entry, (list, tuple)) or len(entry) != 2:
+                raise HandlerError("ERR_VALIDATION", f"Invalid color_ramp_elements stop {entry!r}; expected [pos, rgba].")
+            parsed.append((float(entry[0]), _promote_rgba(entry[1])))
+        parsed.sort(key=lambda item: item[0])
+
         while len(elems) > 2:
             elems.remove(elems[-1])
-        for i, entry in enumerate(value):
-            pos, rgba = float(entry[0]), tuple(entry[1])
-            el = elems[i] if i < len(elems) else elems.new(pos)
-            el.position = pos
+        # Park existing stops at ends before setting sorted endpoints so Blender's auto-sort cannot swap them mid-update
+        elems[1].position = 1.0
+        elems[0].position = 0.0
+        elems[0].position = parsed[0][0]
+        elems[0].color = parsed[0][1]
+        elems[-1].position = parsed[-1][0]
+        elems[-1].color = parsed[-1][1]
+        for pos, rgba in parsed[1:-1]:
+            el = elems.new(pos)
             el.color = rgba
         return
 
@@ -72,13 +93,25 @@ def _apply_node_prop(node: bpy.types.Node, prop_name: str, value: Any) -> None:
         return
 
     if hasattr(node, prop_name):
-        setattr(node, prop_name, tuple(value) if isinstance(value, list) else value)
+        try:
+            setattr(node, prop_name, tuple(value) if isinstance(value, list) else value)
+        except (TypeError, ValueError) as exc:
+            raise HandlerError("ERR_VALIDATION", f"Invalid value for property '{prop_name}' on '{node.bl_idname}': {exc}") from exc
         return
 
     # Blender 5.x promoted many former node properties into menu input sockets (e.g., Mode, Type)
     for sock in node.inputs:
+        if not getattr(sock, "enabled", True) or not hasattr(sock, "default_value"):
+            continue
         if sock.name.lower() == prop_name.lower() or sock.identifier.lower() == prop_name.lower():
-            sock.default_value = value
+            coerced = compat.coerce_socket_value(getattr(sock, "bl_idname", ""), value)
+            try:
+                sock.default_value = coerced
+            except (TypeError, ValueError) as exc:
+                raise HandlerError(
+                    "ERR_VALIDATION",
+                    f"Invalid value for socket property '{prop_name}' on '{node.bl_idname}': {exc}",
+                ) from exc
             return
 
     raise HandlerError(
@@ -145,7 +178,12 @@ def handle_nodegraph_build(args: dict[str, Any]) -> dict[str, Any]:
         alias = nspec["id"]
         bl_type = compat.resolve_node_type(nspec["node_type"], domain)
 
-        node = None if replace else tree.nodes.get(alias)
+        node = None if replace else alias_map.get(alias)
+        if node is not None and getattr(node, "bl_idname", None) != bl_type:
+            raise HandlerError(
+                "ERR_VALIDATION",
+                f"Existing node '{alias}' has type '{node.bl_idname}', cannot patch as '{bl_type}'.",
+            )
         if node is None:
             try:
                 node = tree.nodes.new(type=bl_type)
@@ -206,13 +244,19 @@ def handle_nodegraph_build(args: dict[str, Any]) -> dict[str, Any]:
             mod = next((m for m in obj.modifiers if m.type == "NODES" and m.node_group == tree), None)
             if mod is None:
                 mod = obj.modifiers.new(name=tree.name, type="NODES")
+                if mod is None:
+                    raise HandlerError(
+                        "ERR_VALIDATION",
+                        f"Object '{obj.name}' ({obj.type}) does not support Geometry Nodes modifiers.",
+                    )
                 mod.node_group = tree
             assigned.append(obj.name)
 
     if domain == "world":
         bpy.context.scene.world = owner
 
-    bpy.context.view_layer.update()
+    if bpy.context.view_layer:
+        bpy.context.view_layer.update()
     return {
         "domain": domain,
         "target": owner.name,

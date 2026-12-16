@@ -102,11 +102,11 @@ def _transform_node(
         if key == "properties" and isinstance(val, dict):
             # Do not recursively drop keys named "title"/"default" if they are actual model fields
             out["properties"] = {
-                prop_name: _transform_node(prop_schema, defs, opts, ref_stack, depth + 1)
+                prop_name: _transform_node(prop_schema, defs, opts, ref_stack, depth)
                 for prop_name, prop_schema in val.items()
             }
         else:
-            out[key] = _transform_node(val, defs, opts, ref_stack, depth + 1)
+            out[key] = _transform_node(val, defs, opts, ref_stack, depth)
 
     # 2. Convert `const` -> single-element `enum` for broader grammar support
     if opts.const_to_enum and "const" in out:
@@ -172,10 +172,14 @@ def _simplify_nullable_anyof(
     base_type = base.get("type")
     if isinstance(base_type, str):
         base["type"] = [base_type, "null"]
+        if "enum" in base and isinstance(base["enum"], list) and None not in base["enum"]:
+            base["enum"] = [*base["enum"], None]
         base.update(siblings)
         return base
     if isinstance(base_type, list) and "null" not in base_type:
         base["type"] = [*base_type, "null"]
+        if "enum" in base and isinstance(base["enum"], list) and None not in base["enum"]:
+            base["enum"] = [*base["enum"], None]
         base.update(siblings)
         return base
 

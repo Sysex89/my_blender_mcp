@@ -145,10 +145,16 @@ def handle_modifier_configure(args: dict[str, Any]) -> dict[str, Any]:
         created = False
         if mod is None:
             mod = obj.modifiers.new(name=mod_name or mtype.title(), type=mtype)
+            if mod is None:
+                raise HandlerError(
+                    "ERR_VALIDATION",
+                    f"Object '{obj.name}' ({obj.type}) does not support modifier type '{mtype}'.",
+                )
             created = True
 
         applied_inputs = _configure_modifier(obj, mod, cfg)
-        bpy.context.view_layer.update()
+        if bpy.context.view_layer:
+            bpy.context.view_layer.update()
         out: dict[str, Any] = {
             "action": action,
             "target": obj.name,
@@ -167,18 +173,23 @@ def handle_modifier_configure(args: dict[str, Any]) -> dict[str, Any]:
 
     if action == "remove":
         obj.modifiers.remove(mod)
-        bpy.context.view_layer.update()
+        if bpy.context.view_layer:
+            bpy.context.view_layer.update()
         return {"action": action, "target": obj.name, "removed": mod_name}
 
     if action == "apply":
         if obj.data is not None and obj.data.users > 1:
             obj.data = obj.data.copy()
-        with window_override():
-            with bpy.context.temp_override(active_object=obj, object=obj, selected_objects=[obj]):
-                res = bpy.ops.object.modifier_apply("EXEC_DEFAULT", False, modifier=mod.name)
+        try:
+            with window_override():
+                with bpy.context.temp_override(active_object=obj, object=obj, selected_objects=[obj]):
+                    res = bpy.ops.object.modifier_apply("EXEC_DEFAULT", False, modifier=mod.name)
+        except RuntimeError as exc:
+            raise HandlerError("ERR_VALIDATION", f"Cannot apply modifier '{mod_name}' on '{obj.name}': {exc}") from exc
         if "FINISHED" not in res:
             raise HandlerError("ERR_INTERNAL", f"Failed to apply modifier '{mod_name}' on '{obj.name}'.")
-        bpy.context.view_layer.update()
+        if bpy.context.view_layer:
+            bpy.context.view_layer.update()
         return {
             "action": action,
             "target": obj.name,
@@ -187,16 +198,20 @@ def handle_modifier_configure(args: dict[str, Any]) -> dict[str, Any]:
         }
 
     if action == "reorder":
-        target_idx = int(args.get("index", 0))
+        raw_idx = args.get("index")
+        target_idx = 0 if raw_idx is None else int(raw_idx)
         clamped = max(0, min(target_idx, len(obj.modifiers) - 1))
-        with window_override():
-            with bpy.context.temp_override(active_object=obj, object=obj, selected_objects=[obj]):
-                res = bpy.ops.object.modifier_move_to_index(
-                    "EXEC_DEFAULT",
-                    False,
-                    modifier=mod.name,
-                    index=clamped,
-                )
+        try:
+            with window_override():
+                with bpy.context.temp_override(active_object=obj, object=obj, selected_objects=[obj]):
+                    res = bpy.ops.object.modifier_move_to_index(
+                        "EXEC_DEFAULT",
+                        False,
+                        modifier=mod.name,
+                        index=clamped,
+                    )
+        except RuntimeError as exc:
+            raise HandlerError("ERR_VALIDATION", f"Cannot reorder modifier '{mod_name}' on '{obj.name}': {exc}") from exc
         if "FINISHED" not in res:
             raise HandlerError("ERR_INTERNAL", f"Failed to reorder modifier '{mod_name}'.")
         return {"action": action, "target": obj.name, "modifier": mod.name, "stack_index": clamped}

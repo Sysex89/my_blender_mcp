@@ -4,8 +4,10 @@ import argparse
 import os
 import secrets
 import shlex
+import socket
 import threading
 import time
+import urllib.parse
 import webbrowser
 from pathlib import Path
 
@@ -47,7 +49,7 @@ def _parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     parser.add_argument(
         "--ipc-endpoint",
         type=str,
-        default="auto",
+        default=None,
         help="Blender IPC endpoint (auto, unix://..., tcp://..., or discovery .json path).",
     )
     parser.add_argument(
@@ -67,7 +69,7 @@ def _parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     parser.add_argument(
         "--read-only",
         action="store_true",
-        default=False,
+        default=None,
         help="Run the injected Blender MCP server in read-only mode.",
     )
     parser.add_argument(
@@ -86,16 +88,31 @@ def _parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     return parser.parse_args(argv)
 
 
+def _build_browser_url(host: str, port: int, token: str) -> tuple[str, str]:
+    connect_host = host
+    if host == "0.0.0.0":
+        connect_host = "127.0.0.1"
+    elif host == "::":
+        connect_host = "::1"
+    url_host = f"[{connect_host}]" if ":" in connect_host and not connect_host.startswith("[") else connect_host
+    q_token = urllib.parse.quote(token, safe="")
+    return connect_host, f"http://{url_host}:{port}/?token={q_token}"
+
+
 def main(argv: list[str] | None = None) -> int:
     args = _parse_args(argv)
-    agent_cmd = shlex.split(args.agent_cmd)
+    try:
+        agent_cmd = shlex.split(args.agent_cmd, posix=(os.name != "nt"))
+    except ValueError as exc:
+        raise SystemExit(f"Error: invalid --agent-cmd: {exc}") from exc
     if not agent_cmd:
         raise SystemExit("Error: --agent-cmd must not be empty.")
 
-    cfg_overrides: dict[str, object] = {
-        "ipc_endpoint": args.ipc_endpoint,
-        "read_only": args.read_only,
-    }
+    cfg_overrides: dict[str, object] = {}
+    if args.ipc_endpoint is not None:
+        cfg_overrides["ipc_endpoint"] = args.ipc_endpoint
+    if args.read_only is not None:
+        cfg_overrides["read_only"] = args.read_only
     if args.headless_blender_bin is not None:
         cfg_overrides["headless_blender_bin"] = args.headless_blender_bin
     if args.workspace_roots:
@@ -111,15 +128,21 @@ def main(argv: list[str] | None = None) -> int:
 
     token = args.token if args.token is not None else secrets.token_urlsafe(24)
     app, bound_token = create_sidecar_app(manager, auth_token=token, manage_lifespan=True)
-    url = f"http://{args.host}:{args.port}/?token={bound_token}"
+    connect_host, url = _build_browser_url(args.host, args.port, bound_token)
 
     print(f"[blender-mcp-acp] Agent command : {' '.join(agent_cmd)}", flush=True)
-    print(f"[blender-mcp-acp] Blender IPC   : {args.ipc_endpoint}", flush=True)
+    print(f"[blender-mcp-acp] Blender IPC   : {mcp_cfg.ipc_endpoint}", flush=True)
     print(f"[blender-mcp-acp] Sidecar URL   : {url}", flush=True)
 
     if not args.no_browser:
         def _open_soon() -> None:
-            time.sleep(0.6)
+            deadline = time.monotonic() + 5.0
+            while time.monotonic() < deadline:
+                try:
+                    with socket.create_connection((connect_host, args.port), timeout=0.1):
+                        break
+                except OSError:
+                    time.sleep(0.05)
             try:
                 webbrowser.open(url)
             except Exception:

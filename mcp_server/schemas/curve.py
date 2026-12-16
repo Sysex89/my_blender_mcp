@@ -70,8 +70,22 @@ class CurveGeometrySettings(StrictModel):
     bevel_object: NameOrRef | None = None
     taper_object: NameOrRef | None = None
     use_fill_caps: bool = False
-    fill_mode: Literal["FULL", "BACK", "FRONT", "HALF", "NONE", "BOTH"] = "FULL"
+    fill_mode: Literal["FULL", "BACK", "FRONT", "HALF", "NONE", "BOTH"] | None = None
     twist_mode: Literal["MINIMUM", "TANGENT", "Z_UP"] = "MINIMUM"
+
+    @model_validator(mode="after")
+    def _validate_fill_mode(self) -> CurveGeometrySettings:
+        if self.dimensions == "2D":
+            mode = self.fill_mode or "NONE"
+            valid = ("NONE", "BACK", "FRONT", "BOTH")
+        else:
+            mode = self.fill_mode or "FULL"
+            valid = ("FULL", "BACK", "FRONT", "HALF")
+        if mode not in valid:
+            raise ValueError(f"fill_mode='{mode}' is invalid for {self.dimensions} curve; expected one of {valid}")
+        if self.fill_mode != mode:
+            object.__setattr__(self, "fill_mode", mode)
+        return self
 
 
 class CurveManageArgs(MutatingArgs):

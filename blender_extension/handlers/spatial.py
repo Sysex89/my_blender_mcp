@@ -42,40 +42,42 @@ class _WorldMeshSnapshot:
         self._bvh: BVHTree | None = None
         self.is_watertight: bool = False
 
-        if evaluated:
-            assert depsgraph is not None
-            self._eval_obj = obj.evaluated_get(depsgraph)
-            mesh = self._eval_obj.to_mesh()
-            if mesh is None:
-                self.bm.free()
-                raise HandlerError(
-                    "ERR_VALIDATION",
-                    f"Object '{obj.name}' (type {obj.type}) cannot be evaluated to a mesh.",
-                )
-            self.bm.from_mesh(mesh)
-            world_mat = self._eval_obj.matrix_world.copy()
-        else:
-            if obj.type != "MESH" or obj.data is None:
-                self.bm.free()
-                raise HandlerError(
-                    "ERR_VALIDATION",
-                    f"Object '{obj.name}' (type {obj.type}) is not a mesh for evaluated=False.",
-                )
-            self.bm.from_mesh(obj.data)
-            world_mat = obj.matrix_world.copy()
+        try:
+            if evaluated:
+                assert depsgraph is not None
+                self._eval_obj = obj.evaluated_get(depsgraph)
+                mesh = self._eval_obj.to_mesh()
+                if mesh is None:
+                    raise HandlerError(
+                        "ERR_VALIDATION",
+                        f"Object '{obj.name}' (type {obj.type}) cannot be evaluated to a mesh.",
+                    )
+                self.bm.from_mesh(mesh)
+                world_mat = self._eval_obj.matrix_world.copy()
+            else:
+                if obj.type != "MESH" or obj.data is None:
+                    raise HandlerError(
+                        "ERR_VALIDATION",
+                        f"Object '{obj.name}' (type {obj.type}) is not a mesh for evaluated=False.",
+                    )
+                self.bm.from_mesh(obj.data)
+                world_mat = obj.matrix_world.copy()
 
-        self.matrix_world = world_mat
-        self.bm.transform(world_mat)
-        self.bm.verts.ensure_lookup_table()
-        self.bm.edges.ensure_lookup_table()
-        self.bm.faces.ensure_lookup_table()
-        self.bm.normal_update()
+            self.matrix_world = world_mat
+            self.bm.transform(world_mat)
+            self.bm.verts.ensure_lookup_table()
+            self.bm.edges.ensure_lookup_table()
+            self.bm.faces.ensure_lookup_table()
+            self.bm.normal_update()
 
-        self.aabb_min, self.aabb_max = _compute_world_aabb(self.bm, obj, world_mat)
+            self.aabb_min, self.aabb_max = _compute_world_aabb(self.bm, obj, world_mat)
 
-        # Track watertightness once so containment checks know whether parity ray-cast is valid
-        has_open_or_non_manifold = any(not e.is_manifold for e in self.bm.edges)
-        self.is_watertight = len(self.bm.faces) >= 4 and not has_open_or_non_manifold
+            # Track watertightness once so containment checks know whether parity ray-cast is valid
+            has_open_or_non_manifold = any(not e.is_manifold for e in self.bm.edges)
+            self.is_watertight = len(self.bm.faces) >= 4 and not has_open_or_non_manifold
+        except Exception:
+            self.close()
+            raise
 
     def ensure_tri_bvh(self) -> tuple[bmesh.types.BMesh, BVHTree]:
         if self._bvh is not None and self._tri_bm is not None:
@@ -100,6 +102,7 @@ class _WorldMeshSnapshot:
         self._bvh = None
         if self.bm is not None:
             self.bm.free()
+            self.bm = None  # type: ignore[assignment]
         if self._eval_obj is not None:
             self._eval_obj.to_mesh_clear()
             self._eval_obj = None
@@ -125,7 +128,8 @@ def handle_spatial_verify(args: dict[str, Any]) -> dict[str, Any]:
                 checks.add(required_check)
 
     # Resolve all needed Blender objects up front
-    needed_names: list[str] = list(dict.fromkeys(targets))
+    unique_targets: list[str] = list(dict.fromkeys(targets))
+    needed_names: list[str] = list(unique_targets)
     if ground_target_name and ground_target_name not in needed_names:
         needed_names.append(ground_target_name)
     if clearance_pairs:
@@ -142,6 +146,8 @@ def handle_spatial_verify(args: dict[str, Any]) -> dict[str, Any]:
             raise HandlerError("ERR_NOT_FOUND", f"Object '{name}' does not exist in bpy.data.objects.")
         objs[name] = obj
 
+    if not evaluated and bpy.context.view_layer:
+        bpy.context.view_layer.update()
     depsgraph = bpy.context.evaluated_depsgraph_get() if evaluated else None
     snaps: dict[str, _WorldMeshSnapshot] = {}
 
@@ -149,7 +155,7 @@ def handle_spatial_verify(args: dict[str, Any]) -> dict[str, Any]:
         for name, obj in objs.items():
             snaps[name] = _WorldMeshSnapshot(obj, depsgraph, evaluated)
 
-        target_snaps = [snaps[name] for name in targets]
+        target_snaps = [snaps[name] for name in unique_targets]
         report: dict[str, Any] = {}
 
         if "topology" in checks:
@@ -306,27 +312,39 @@ def _check_grounding(
     if not verts:
         return {"vs": ground_snap.name, "clearance_z": None, "status": "no_support"}
 
-    # Focus on vertices in the bottom 25% of the object (bounded sample count)
+    # Focus on vertices and face centers in the bottom 25% of the object (bounded sample count)
     height = max(snap.aabb_max.z - snap.aabb_min.z, tol * 2.0)
     z_cutoff = snap.aabb_min.z + height * 0.25 + tol
-    candidates = [v.co for v in verts if v.co.z <= z_cutoff]
+    candidates: list[Vector] = [v.co for v in verts if v.co.z <= z_cutoff]
+    for f in snap.bm.faces:
+        fc = f.calc_center_median()
+        if fc.z <= z_cutoff:
+            candidates.append(fc)
     if len(candidates) > _MAX_GROUND_SAMPLES:
         stride = max(1, len(candidates) // _MAX_GROUND_SAMPLES)
         candidates = candidates[::stride]
 
     down = Vector((0.0, 0.0, -1.0))
     up = Vector((0.0, 0.0, 1.0))
-    up_limit = height + tol * 2.0
     min_dz: float | None = None
 
     for pt in candidates:
-        # 1. Upward ray detects vertices sunk below an upward-facing ground surface
-        hit_up, norm_up, _, _ = ground_bvh.ray_cast(pt, up, up_limit)
-        if hit_up is not None and norm_up.z > 0.1:
-            dz = pt.z - hit_up.z  # Negative => penetrating
-            if min_dz is None or dz < min_dz:
-                min_dz = dz
-            continue
+        # 1. Check whether pt is genuinely inside/below ground surface (avoid hitting overhangs/roofs above)
+        is_sunk = False
+        if ground_snap.is_watertight:
+            is_sunk = _point_inside_closed_bvh(pt, ground_bvh)
+        else:
+            near_loc, near_norm, _, _ = ground_bvh.find_nearest(pt)
+            if near_loc is not None and near_norm is not None and (pt - near_loc).dot(near_norm) < -1e-6:
+                is_sunk = True
+
+        if is_sunk:
+            hit_up, norm_up, _, _ = ground_bvh.ray_cast(pt, up)
+            if hit_up is not None and norm_up.z > 0.1:
+                dz = pt.z - hit_up.z  # Negative => penetrating
+                if min_dz is None or dz < min_dz:
+                    min_dz = dz
+                continue
 
         # 2. Downward ray from slightly above pt detects floating or flush contact
         origin = Vector((pt.x, pt.y, pt.z + tol * 0.5))
@@ -335,6 +353,38 @@ def _check_grounding(
             dz = pt.z - hit_dn.z
             if min_dz is None or dz < min_dz:
                 min_dz = dz
+
+    # 3. Pedestal fallback: sample ground_snap's top points within snap's XY bounds against snap's underside
+    if min_dz is None and ground_snap.bm.verts:
+        _, snap_bvh = snap.ensure_tri_bvh()
+        g_height = max(ground_snap.aabb_max.z - ground_snap.aabb_min.z, tol * 2.0)
+        g_cutoff = ground_snap.aabb_max.z - g_height * 0.25 - tol
+        g_candidates: list[Vector] = [
+            v.co
+            for v in ground_snap.bm.verts
+            if v.co.z >= g_cutoff
+            and snap.aabb_min.x - tol <= v.co.x <= snap.aabb_max.x + tol
+            and snap.aabb_min.y - tol <= v.co.y <= snap.aabb_max.y + tol
+        ]
+        for f in ground_snap.bm.faces:
+            fc = f.calc_center_median()
+            if (
+                fc.z >= g_cutoff
+                and snap.aabb_min.x - tol <= fc.x <= snap.aabb_max.x + tol
+                and snap.aabb_min.y - tol <= fc.y <= snap.aabb_max.y + tol
+            ):
+                g_candidates.append(fc)
+        if len(g_candidates) > _MAX_GROUND_SAMPLES:
+            stride = max(1, len(g_candidates) // _MAX_GROUND_SAMPLES)
+            g_candidates = g_candidates[::stride]
+
+        for gpt in g_candidates:
+            origin = Vector((gpt.x, gpt.y, gpt.z - tol * 0.5))
+            hit_up, norm_up, _, _ = snap_bvh.ray_cast(origin, up)
+            if hit_up is not None and norm_up.z < -0.1:
+                dz = hit_up.z - gpt.z
+                if min_dz is None or dz < min_dz:
+                    min_dz = dz
 
     if min_dz is None:
         return {"vs": ground_snap.name, "clearance_z": None, "status": "no_support"}
@@ -422,8 +472,12 @@ def _tris_penetrate(
     return False
 
 
-def _point_inside_closed_bvh(point: Vector, bvh: BVHTree) -> bool:
-    """Ray-casting parity test for watertight world-space meshes."""
+def _point_inside_closed_bvh(point: Vector, bvh: BVHTree, eps: float = 1e-4) -> bool:
+    """Strict interior ray-casting parity test for watertight world-space meshes."""
+    near_loc, _, _, near_dist = bvh.find_nearest(point)
+    if near_loc is not None and near_dist <= eps:
+        return False
+    step = max(1e-6, eps * 0.01)
     origin = point.copy()
     hits = 0
     for _ in range(64):
@@ -431,8 +485,52 @@ def _point_inside_closed_bvh(point: Vector, bvh: BVHTree) -> bool:
         if loc is None:
             break
         hits += 1
-        origin = loc + _PARITY_RAY * 1e-4
+        origin = loc + _PARITY_RAY * step
     return (hits % 2) == 1
+
+
+def _interior_sample_points(snap: _WorldMeshSnapshot, bvh: BVHTree, eps: float) -> list[Vector]:
+    verts = snap.bm.verts
+    if not verts:
+        return []
+    pts: list[Vector] = []
+    centroid = sum((v.co for v in verts), Vector((0.0, 0.0, 0.0))) / len(verts)
+    if not snap.is_watertight or _point_inside_closed_bvh(centroid, bvh, eps):
+        pts.append(centroid)
+
+    span = snap.aabb_max - snap.aabb_min
+    min_dim = min(span.x, span.y, span.z)
+    nudge = max(eps * 2.0, 1e-4)
+    if min_dim > 0.0:
+        nudge = min(nudge, min_dim * 0.1)
+
+    faces = snap.bm.faces
+    if faces:
+        stride = max(1, len(faces) // 32)
+        for i in range(0, len(faces), stride):
+            f = faces[i]
+            if f.normal.length_squared > 1e-12:
+                cand = f.calc_center_median() - f.normal.normalized() * nudge
+                if not snap.is_watertight or _point_inside_closed_bvh(cand, bvh, eps):
+                    pts.append(cand)
+    return pts
+
+
+def _strictly_contained_in(
+    inner: _WorldMeshSnapshot,
+    inner_bvh: BVHTree,
+    outer: _WorldMeshSnapshot,
+    outer_bvh: BVHTree,
+    eps: float,
+) -> bool:
+    if not outer.is_watertight or not inner.bm.verts:
+        return False
+    if not _aabb_overlaps(inner, outer, -eps):
+        return False
+    for pt in _interior_sample_points(inner, inner_bvh, eps):
+        if _point_inside_closed_bvh(pt, outer_bvh, eps):
+            return True
+    return False
 
 
 def _check_intersections(
@@ -471,11 +569,9 @@ def _check_intersections(
             continue
 
         # No surface crossing: test complete containment (e.g. part swallowed inside shell)
-        contained = False
-        if b.is_watertight and a.bm.verts and _point_inside_closed_bvh(a.bm.verts[0].co, bvh_b):
-            contained = True
-        elif a.is_watertight and b.bm.verts and _point_inside_closed_bvh(b.bm.verts[0].co, bvh_a):
-            contained = True
+        contained = _strictly_contained_in(a, bvh_a, b, bvh_b, eps) or _strictly_contained_in(
+            b, bvh_b, a, bvh_a, eps
+        )
 
         if contained:
             results.append(

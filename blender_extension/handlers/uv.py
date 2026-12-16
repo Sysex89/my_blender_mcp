@@ -66,13 +66,16 @@ def _edit_mode_uv_op(
     prev_active = vl.objects.active if vl else None
     prev_selected = [o for o in vl.objects if o.select_get()] if vl else []
 
-    if vl:
-        for o in prev_selected:
-            o.select_set(False)
-        obj.select_set(True)
-        vl.objects.active = obj
-
     try:
+        if vl:
+            try:
+                for o in prev_selected:
+                    o.select_set(False)
+                obj.select_set(True)
+                vl.objects.active = obj
+            except RuntimeError as exc:
+                raise HandlerError("ERR_VALIDATION", f"Cannot select '{obj.name}' for UV operation: {exc}") from exc
+
         with window_override():
             bpy.ops.object.mode_set("EXEC_DEFAULT", False, mode="EDIT")
             bpy.ops.mesh.select_all("EXEC_DEFAULT", False, action="SELECT")
@@ -102,12 +105,34 @@ def _edit_mode_uv_op(
                     correct_aspect=True,
                 )
             elif op == "pack_islands":
-                bpy.ops.uv.select_all("EXEC_DEFAULT", False, action="SELECT")
-                res = compat.call_operator_filtered(
-                    bpy.ops.uv.pack_islands,
-                    rotate=rotate_islands,
-                    margin=island_margin,
-                )
+                switched_area: Any = None
+                prev_area_type: str | None = None
+                wm = getattr(bpy.context, "window_manager", None)
+                win = getattr(bpy.context, "window", None)
+                if win is None and wm is not None and len(wm.windows) > 0:
+                    win = wm.windows[0]
+                screen = getattr(win, "screen", None) if win is not None else None
+                if screen is not None and len(screen.areas) > 0:
+                    if not any(a.type == "IMAGE_EDITOR" for a in screen.areas):
+                        switched_area = screen.areas[0]
+                        prev_area_type = switched_area.type
+                        switched_area.type = "IMAGE_EDITOR"
+                try:
+                    with window_override(area_type="IMAGE_EDITOR"):
+                        bpy.ops.uv.select_all("EXEC_DEFAULT", False, action="SELECT")
+                        res = compat.call_operator_filtered(
+                            bpy.ops.uv.pack_islands,
+                            rotate=rotate_islands,
+                            margin=island_margin,
+                        )
+                except RuntimeError as exc:
+                    raise HandlerError(
+                        "ERR_MODE_CONFLICT",
+                        f"uv.pack_islands requires an IMAGE_EDITOR context: {exc}",
+                    ) from exc
+                finally:
+                    if switched_area is not None and prev_area_type is not None:
+                        switched_area.type = prev_area_type
             else:
                 raise HandlerError("ERR_VALIDATION", f"Unknown uv.operate op '{op}'.")
 
@@ -120,10 +145,16 @@ def _edit_mode_uv_op(
             with window_override():
                 bpy.ops.object.mode_set("EXEC_DEFAULT", False, mode="OBJECT")
         if vl:
-            obj.select_set(False)
+            try:
+                obj.select_set(False)
+            except RuntimeError:
+                pass
             for o in prev_selected:
                 if o.name in bpy.data.objects:
-                    o.select_set(True)
+                    try:
+                        o.select_set(True)
+                    except RuntimeError:
+                        pass
             if prev_active is not None and prev_active.name in bpy.data.objects:
                 vl.objects.active = prev_active
 

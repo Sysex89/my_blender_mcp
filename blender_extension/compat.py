@@ -27,6 +27,9 @@ def ensure_collection(name: str | None, *, create_if_missing: bool = True) -> bp
             return vl.active_layer_collection.collection
         return scene.collection
 
+    if scene is not None and getattr(scene, "collection", None) is not None and name == scene.collection.name:
+        return scene.collection
+
     col = bpy.data.collections.get(name)
     if col is None:
         if not create_if_missing:
@@ -71,9 +74,14 @@ def require_object(name: str, expected_type: str | None = None) -> bpy.types.Obj
     return obj
 
 
-def check_applied_scale(obj: bpy.types.Object) -> None:
+def is_scale_applied(obj: bpy.types.Object) -> bool:
     sx, sy, sz = obj.scale
-    if any(abs(s - 1.0) > 1e-4 for s in (sx, sy, sz)):
+    return all(abs(s - 1.0) <= 1e-4 for s in (sx, sy, sz))
+
+
+def check_applied_scale(obj: bpy.types.Object) -> None:
+    if not is_scale_applied(obj):
+        sx, sy, sz = obj.scale
         raise HandlerError(
             "ERR_UNAPPLIED_SCALE",
             f"Object '{obj.name}' has unapplied scale {[round(sx, 4), round(sy, 4), round(sz, 4)]}.",
@@ -183,6 +191,8 @@ def ensure_action_and_slot(
 
     if slot_name:
         for candidate in action.slots:
+            if getattr(candidate, "target_id_type", id_type) != id_type:
+                continue
             if candidate.name_display == slot_name or candidate.identifier == slot_name:
                 slot = candidate
                 break
@@ -192,10 +202,14 @@ def ensure_action_and_slot(
         return action, slot
 
     slot = getattr(anim_data, "action_slot", None)
+    if slot is not None and getattr(slot, "target_id_type", id_type) != id_type:
+        slot = None
     if slot is None:
-        # Reuse existing compatible slot or create one bound to id_block
+        id_prefix = id_type[:2]
         for candidate in action.slots:
-            if getattr(candidate, "target_id_type", id_type) == id_type:
+            if getattr(candidate, "target_id_type", id_type) != id_type:
+                continue
+            if candidate.name_display == id_block.name or candidate.identifier == f"{id_prefix}{id_block.name}":
                 slot = candidate
                 break
         if slot is None:
@@ -305,7 +319,7 @@ def resolve_io_operator(direction: str, fmt: str) -> Any:
             return bpy.ops.import_scene.gltf
         if fmt == "fbx":
             # C++ wm.fbx_import ships in Blender 4.5+/5.x; fall back to import_scene.fbx on 4.2–4.4
-            if hasattr(bpy.ops.wm, "fbx_import"):
+            if hasattr(bpy.types, "WM_OT_fbx_import"):
                 return bpy.ops.wm.fbx_import
             return bpy.ops.import_scene.fbx
         if fmt == "obj":
@@ -396,7 +410,7 @@ def get_or_create_node_tree(
             if not create_if_missing:
                 raise HandlerError("ERR_NOT_FOUND", f"Material '{target_name}' does not exist.")
             mat = bpy.data.materials.new(name=target_name)
-        if mat.node_tree is None and bpy.app.version < (5, 0, 0):
+        if bpy.app.version < (5, 0, 0) and (mat.node_tree is None or not getattr(mat, "use_nodes", True)):
             mat.use_nodes = True
         if mat.node_tree is None:
             raise HandlerError("ERR_INTERNAL", f"Material '{target_name}' has no shader node_tree.")
@@ -408,7 +422,7 @@ def get_or_create_node_tree(
             if not create_if_missing:
                 raise HandlerError("ERR_NOT_FOUND", f"World '{target_name}' does not exist.")
             world = bpy.data.worlds.new(name=target_name)
-        if world.node_tree is None and bpy.app.version < (5, 0, 0):
+        if bpy.app.version < (5, 0, 0) and (world.node_tree is None or not getattr(world, "use_nodes", True)):
             world.use_nodes = True
         if world.node_tree is None:
             raise HandlerError("ERR_INTERNAL", f"World '{target_name}' has no node_tree.")
@@ -430,7 +444,14 @@ def get_or_create_node_tree(
         return ng, ng
 
     if domain == "compositor":
-        scene = bpy.data.scenes.get(target_name) or bpy.context.scene
+        if target_name:
+            scene = bpy.data.scenes.get(target_name)
+            if scene is None:
+                raise HandlerError("ERR_NOT_FOUND", f"Scene '{target_name}' does not exist.")
+        else:
+            scene = bpy.context.scene
+            if scene is None:
+                raise HandlerError("ERR_NOT_FOUND", "No active scene.")
         if hasattr(scene, "compositing_node_group"):
             # Blender 5.0+ CompositorNodeTree datablock
             ng = scene.compositing_node_group
@@ -528,6 +549,29 @@ def coerce_socket_value(socket_type: str, value: Any) -> Any:
         if col is None:
             raise HandlerError("ERR_NOT_FOUND", f"Collection '{value}' does not exist.")
         return col
+    if socket_type == "NodeSocketFloat":
+        if isinstance(value, bool):
+            raise HandlerError("ERR_VALIDATION", f"Expected float for '{socket_type}', got bool.")
+        try:
+            return float(value)
+        except (TypeError, ValueError) as exc:
+            raise HandlerError("ERR_VALIDATION", f"Invalid float value '{value}' for '{socket_type}': {exc}") from exc
+    if socket_type == "NodeSocketInt":
+        if isinstance(value, bool):
+            raise HandlerError("ERR_VALIDATION", f"Expected int for '{socket_type}', got bool.")
+        try:
+            return int(value)
+        except (TypeError, ValueError) as exc:
+            raise HandlerError("ERR_VALIDATION", f"Invalid int value '{value}' for '{socket_type}': {exc}") from exc
+    if socket_type == "NodeSocketBool":
+        return bool(value)
+    if socket_type == "NodeSocketColor":
+        if isinstance(value, (list, tuple)):
+            if len(value) == 3:
+                return (float(value[0]), float(value[1]), float(value[2]), 1.0)
+            if len(value) == 4:
+                return (float(value[0]), float(value[1]), float(value[2]), float(value[3]))
+            raise HandlerError("ERR_VALIDATION", f"Color value must have 3 or 4 components, got {len(value)}.")
     if isinstance(value, list):
         return tuple(value)
     return value
@@ -560,6 +604,9 @@ def set_geonodes_modifier_input(
 
     # Blender 4.2–5.1 IDProperty dict path
     mod[ident] = coerced
+    owner = getattr(mod, "id_data", None)
+    if owner is not None and hasattr(owner, "update_tag"):
+        owner.update_tag()
     return ident
 
 
@@ -592,7 +639,7 @@ def _serialize_rna_value(val: Any) -> Any:
         return val.name
     if hasattr(val, "__len__") and not isinstance(val, (bytes, bytearray)):
         try:
-            return [float(x) if isinstance(x, float) else x for x in val]
+            return [_serialize_rna_value(x) for x in val]
         except TypeError:
             return str(val)
     return str(val)

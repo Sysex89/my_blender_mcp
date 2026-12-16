@@ -69,13 +69,23 @@ def _append_splines(curve_data: bpy.types.Curve, splines_spec: list[dict[str, An
 
 
 def _apply_geometry(curve_data: bpy.types.Curve, geom: dict[str, Any]) -> None:
-    curve_data.dimensions = geom.get("dimensions", "3D")
+    dims = geom.get("dimensions", "3D")
+    curve_data.dimensions = dims
     curve_data.resolution_u = int(geom.get("resolution_u", 12))
     curve_data.extrude = float(geom.get("extrude", 0.0))
     curve_data.bevel_depth = float(geom.get("bevel_depth", 0.0))
     curve_data.bevel_resolution = int(geom.get("bevel_resolution", 4))
     curve_data.use_fill_caps = bool(geom.get("use_fill_caps", False))
-    curve_data.fill_mode = geom.get("fill_mode", "FULL")
+    fill_mode = geom.get("fill_mode")
+    if fill_mode is None:
+        fill_mode = "NONE" if dims == "2D" else "FULL"
+    valid_fill = ("NONE", "BACK", "FRONT", "BOTH") if dims == "2D" else ("FULL", "BACK", "FRONT", "HALF")
+    if fill_mode not in valid_fill:
+        raise HandlerError(
+            "ERR_VALIDATION",
+            f"fill_mode='{fill_mode}' is invalid for {dims} curve; expected one of {valid_fill}.",
+        )
+    curve_data.fill_mode = fill_mode
     curve_data.twist_mode = geom.get("twist_mode", "MINIMUM")
 
     bevel_obj_name = geom.get("bevel_object")
@@ -108,6 +118,8 @@ def handle_curve_manage(args: dict[str, Any]) -> dict[str, Any]:
         obj.location = Vector(args.get("loc", (0.0, 0.0, 0.0)))
         obj.rotation_euler = compat.euler_deg_to_rad(args.get("rot_euler_deg", (0.0, 0.0, 0.0)))
         col = compat.link_object(obj, args.get("collection"))
+        if bpy.context.view_layer:
+            bpy.context.view_layer.update()
         return {
             "action": action,
             "name": obj.name,
@@ -124,14 +136,20 @@ def handle_curve_manage(args: dict[str, Any]) -> dict[str, Any]:
         pts = _append_splines(curve_data, args["splines"])
         if args.get("geometry"):
             _apply_geometry(curve_data, args["geometry"])
+        if bpy.context.view_layer:
+            bpy.context.view_layer.update()
         return {"action": action, "name": obj.name, "splines": len(curve_data.splines), "points": pts}
 
     if action == "append_splines":
         pts = _append_splines(curve_data, args["splines"])
+        if bpy.context.view_layer:
+            bpy.context.view_layer.update()
         return {"action": action, "name": obj.name, "splines": len(curve_data.splines), "added_points": pts}
 
     if action == "configure_geometry":
         _apply_geometry(curve_data, args["geometry"])
+        if bpy.context.view_layer:
+            bpy.context.view_layer.update()
         return {"action": action, "name": obj.name}
 
     if action == "convert_to_mesh":
@@ -157,6 +175,8 @@ def handle_curve_manage(args: dict[str, Any]) -> dict[str, Any]:
             if old_data.users == 0:
                 bpy.data.curves.remove(old_data)
 
+        if bpy.context.view_layer:
+            bpy.context.view_layer.update()
         return {
             "action": action,
             "name": mesh_obj.name,

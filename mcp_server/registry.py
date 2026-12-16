@@ -342,6 +342,7 @@ def build_tool_result(
     serializer: CompactSerializer,
     *,
     emit_structured_content: bool = True,
+    force_full_ctx: bool = False,
 ) -> CallToolResult:
     image_block: ImageContent | None = None
 
@@ -353,7 +354,7 @@ def build_tool_result(
             image_block = ImageContent(type="image", data=b64, mime_type=mime)
             resp = resp.model_copy(update={"data": data_copy})
 
-    structured_dict, text, is_error = serializer.to_mcp_payload(resp)
+    structured_dict, text, is_error = serializer.to_mcp_payload(resp, force_full_ctx=force_full_ctx)
     blocks: list[TextContent | ImageContent] = [TextContent(type="text", text=text)]
     if image_block is not None:
         blocks.append(image_block)
@@ -402,6 +403,7 @@ async def dispatch_tool_call(
 ) -> CallToolResult:
     t0 = time.monotonic()
     emit_structured = cfg.emit_structured_content if cfg is not None else True
+    force_full_ctx = cfg.stateless_http if cfg is not None else False
 
     def _finish(resp: ToolResponse[Any]) -> CallToolResult:
         if cfg is not None:
@@ -411,6 +413,7 @@ async def dispatch_tool_call(
             resp,
             serializer,
             emit_structured_content=emit_structured,
+            force_full_ctx=force_full_ctx,
         )
 
     spec = spec_by_name.get(name)
@@ -467,29 +470,107 @@ async def dispatch_tool_call(
     dumped = validated.model_dump(mode="json")
 
     if cfg is not None:
-        if name == "history.undo" and cfg.read_only and dumped.get("action") != "inspect_stack":
-            return _finish(
-                ToolResponse(
-                    ok=False,
-                    rev=current_rev,
-                    error=ErrorDetail(
-                        code="ERR_SANDBOX_DENIED",
-                        message="Only history.undo(action='inspect_stack') is allowed in read_only mode.",
-                    ),
+        if name == "history.undo":
+            if cfg.read_only and dumped.get("action") != "inspect_stack":
+                return _finish(
+                    ToolResponse(
+                        ok=False,
+                        rev=current_rev,
+                        error=ErrorDetail(
+                            code="ERR_SANDBOX_DENIED",
+                            message="Only history.undo(action='inspect_stack') is allowed in read_only mode.",
+                        ),
+                    )
                 )
-            )
-        if name == "scene.batch" and len(dumped.get("steps", [])) > cfg.max_batch_steps:
-            return _finish(
-                ToolResponse(
-                    ok=False,
-                    rev=current_rev,
-                    error=ErrorDetail(
-                        code="ERR_LIMIT_EXCEEDED",
-                        message=f"Batch has {len(dumped['steps'])} steps, exceeding max_batch_steps={cfg.max_batch_steps}.",
-                    ),
+            dumped["_undo_guard"] = cfg.undo_guard
+
+        if name == "scene.batch":
+            steps = dumped.get("steps", [])
+            if len(steps) > cfg.max_batch_steps:
+                return _finish(
+                    ToolResponse(
+                        ok=False,
+                        rev=current_rev,
+                        error=ErrorDetail(
+                            code="ERR_LIMIT_EXCEEDED",
+                            message=f"Batch has {len(steps)} steps, exceeding max_batch_steps={cfg.max_batch_steps}.",
+                        ),
+                    )
                 )
-            )
-        if cfg.require_expected_rev and spec.mutating and dumped.get("expected_rev") is None:
+            roots_list = [str(p) for p in cfg.workspace_roots]
+            dumped["_workspace_roots"] = roots_list
+            raw_steps = arguments.get("steps") if isinstance(arguments.get("steps"), list) else []
+            for s_idx, step in enumerate(steps):
+                step_op = step.get("op")
+                inner_spec = spec_by_name.get(step_op)
+                if inner_spec is None:
+                    return _finish(
+                        ToolResponse(
+                            ok=False,
+                            rev=current_rev,
+                            error=ErrorDetail(
+                                code="ERR_NOT_FOUND",
+                                message=f"Batch step {s_idx} references unknown op '{step_op}'.",
+                                step=s_idx,
+                            ),
+                        )
+                    )
+                if inner_spec.toolset not in cfg.enabled_toolsets:
+                    return _finish(
+                        ToolResponse(
+                            ok=False,
+                            rev=current_rev,
+                            error=ErrorDetail(
+                                code="ERR_SANDBOX_DENIED",
+                                message=f"Batch step {s_idx} op '{step_op}' belongs to disabled toolset '{inner_spec.toolset}'.",
+                                step=s_idx,
+                            ),
+                        )
+                    )
+                if cfg.read_only and inner_spec.mutating:
+                    return _finish(
+                        ToolResponse(
+                            ok=False,
+                            rev=current_rev,
+                            error=ErrorDetail(
+                                code="ERR_SANDBOX_DENIED",
+                                message=f"Batch step {s_idx} op '{step_op}' is blocked in read_only mode.",
+                                step=s_idx,
+                            ),
+                        )
+                    )
+                step_args = step.get("args")
+                if isinstance(step_args, dict):
+                    if step_op == "io.transfer":
+                        step_args["_workspace_roots"] = roots_list
+                    elif step_op == "viewport.capture":
+                        raw_step = raw_steps[s_idx] if s_idx < len(raw_steps) and isinstance(raw_steps[s_idx], dict) else {}
+                        raw_step_args = raw_step.get("args") if isinstance(raw_step.get("args"), dict) else {}
+                        if "format" not in raw_step_args:
+                            step_args["format"] = cfg.default_capture_format
+                        step_args["width"] = min(int(step_args.get("width", 640)), cfg.max_capture_px)
+                        step_args["height"] = min(int(step_args.get("height", 480)), cfg.max_capture_px)
+                    elif step_op == "anim.keyframe":
+                        cmd = step_args.get("command") or {}
+                        if cmd.get("action") == "set_keyframes":
+                            total_kfs = sum(len(t.get("points", [])) for t in cmd.get("tracks", []))
+                            if total_kfs > cfg.max_keyframes_per_call:
+                                return _finish(
+                                    ToolResponse(
+                                        ok=False,
+                                        rev=current_rev,
+                                        error=ErrorDetail(
+                                            code="ERR_LIMIT_EXCEEDED",
+                                            message=f"Batch step {s_idx} sets {total_kfs} keyframes, exceeding max_keyframes_per_call={cfg.max_keyframes_per_call}.",
+                                            step=s_idx,
+                                        ),
+                                    )
+                                )
+
+        needs_expected_rev = spec.mutating or (
+            name == "history.undo" and dumped.get("action") in ("undo", "redo")
+        )
+        if cfg.require_expected_rev and needs_expected_rev and dumped.get("expected_rev") is None:
             return _finish(
                 ToolResponse(
                     ok=False,
@@ -501,8 +582,27 @@ async def dispatch_tool_call(
                 )
             )
         if name == "io.transfer" or (name == "scene.inspect" and dumped.get("scope") == "blend_audit"):
-            if cfg.workspace_roots:
-                dumped["_workspace_roots"] = [str(p) for p in cfg.workspace_roots]
+            dumped["_workspace_roots"] = [str(p) for p in cfg.workspace_roots]
+        if name == "viewport.capture":
+            if "format" not in arguments:
+                dumped["format"] = cfg.default_capture_format
+            dumped["width"] = min(int(dumped.get("width", 640)), cfg.max_capture_px)
+            dumped["height"] = min(int(dumped.get("height", 480)), cfg.max_capture_px)
+        if name == "anim.keyframe":
+            cmd = dumped.get("command") or {}
+            if cmd.get("action") == "set_keyframes":
+                total_kfs = sum(len(t.get("points", [])) for t in cmd.get("tracks", []))
+                if total_kfs > cfg.max_keyframes_per_call:
+                    return _finish(
+                        ToolResponse(
+                            ok=False,
+                            rev=current_rev,
+                            error=ErrorDetail(
+                                code="ERR_LIMIT_EXCEEDED",
+                                message=f"Requested {total_kfs} keyframes, exceeding max_keyframes_per_call={cfg.max_keyframes_per_call}.",
+                            ),
+                        )
+                    )
         if cfg.dry_run_validate:
             return _finish(
                 ToolResponse(
@@ -532,5 +632,19 @@ async def dispatch_tool_call(
         )
 
     payload = {k: v for k, v in raw_resp.items() if k != "id"}
-    resp = ToolResponse[Any].model_validate(payload)
+    try:
+        resp = ToolResponse[Any].model_validate(payload)
+    except ValidationError as exc:
+        first = exc.errors()[0] if exc.errors() else None
+        msg = first["msg"] if first else str(exc)
+        return _finish(
+            ToolResponse(
+                ok=False,
+                rev=getattr(ipc_client, "latest_rev", current_rev),
+                error=ErrorDetail(
+                    code="ERR_INTERNAL",
+                    message=f"Malformed response from Blender for '{name}': {msg}",
+                ),
+            )
+        )
     return _finish(resp)

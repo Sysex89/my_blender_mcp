@@ -54,15 +54,13 @@ class BlenderACPSessionManager:
         self._blender = BlenderIPCClient(
             config=self.mcp_config,
             on_ctx_changed=self._on_blender_ctx_changed,
+            on_reconnect=self._on_blender_reconnect,
         )
         await self._blender.start()
         await self._ensure_acp_session()
 
     async def close(self) -> None:
-        for perm in list(self._pending_perms.values()):
-            if not perm.future.done():
-                perm.future.set_result({"outcome": {"outcome": "cancelled"}})
-        self._pending_perms.clear()
+        await self._cancel_pending_permissions()
 
         if self._acp is not None:
             await self._acp.close()
@@ -70,6 +68,16 @@ class BlenderACPSessionManager:
         if self._blender is not None:
             await self._blender.close()
             self._blender = None
+
+    async def _cancel_pending_permissions(self) -> None:
+        perms = list(self._pending_perms.values())
+        self._pending_perms.clear()
+        for perm in perms:
+            if not perm.future.done():
+                perm.future.set_result({"outcome": {"outcome": "cancelled"}})
+            await self._broadcast(
+                {"type": "permission_resolved", "perm_id": perm.perm_id, "option_id": None}
+            )
 
     def subscribe(self, sink: EventSink) -> None:
         self._subscribers.add(sink)
@@ -83,10 +91,17 @@ class BlenderACPSessionManager:
         args.append("--compact" if self.mcp_config.compact else "--no-compact")
         if self.mcp_config.read_only:
             args.append("--read-only")
-        if self.mcp_config.ipc_endpoint:
-            args.extend(["--ipc-endpoint", self.mcp_config.ipc_endpoint])
-        if self.mcp_config.headless_blender_bin is not None:
-            args.extend(["--headless-blender-bin", str(self.mcp_config.headless_blender_bin)])
+
+        resolved_ep = self._blender.resolved_ipc_endpoint if self._blender is not None else None
+        if resolved_ep is not None:
+            args.extend(["--ipc-endpoint", str(resolved_ep)])
+        else:
+            if self.mcp_config.ipc_endpoint:
+                args.extend(["--ipc-endpoint", self.mcp_config.ipc_endpoint])
+            if self.mcp_config.headless_blender_bin is not None:
+                args.extend(["--headless-blender-bin", str(self.mcp_config.headless_blender_bin)])
+            if self.mcp_config.headless_startup_blend is not None:
+                args.extend(["--headless-startup-blend", str(self.mcp_config.headless_startup_blend)])
         for root in self.mcp_config.workspace_roots:
             args.extend(["--workspace-root", str(root)])
 
@@ -112,17 +127,19 @@ class BlenderACPSessionManager:
             "auto_approve_readonly": self.auto_approve_readonly,
             "timeline": list(self._timeline[-200:]),
             "pending_permissions": [
-                {"perm_id": p.perm_id, **p.params} for p in self._pending_perms.values()
+                {**p.params, "perm_id": p.perm_id} for p in self._pending_perms.values()
             ],
         }
 
     async def new_session(self) -> dict[str, Any]:
         if self._turn_active and self._session_id and self._acp and self._acp.running:
             await self._acp.cancel(self._session_id)
-        self._timeline.clear()
-        self._session_id = None
-        await self._ensure_acp_session()
-        snap = self.snapshot_state()
+        await self._cancel_pending_permissions()
+        async with self._turn_lock:
+            self._timeline.clear()
+            self._session_id = None
+            await self._ensure_acp_session()
+            snap = self.snapshot_state()
         await self._broadcast(snap)
         return snap
 
@@ -219,6 +236,7 @@ class BlenderACPSessionManager:
             return turn_done
 
     async def cancel_turn(self) -> None:
+        await self._cancel_pending_permissions()
         if self._acp is not None and self._acp.running and self._session_id is not None:
             await self._acp.cancel(self._session_id)
             await self._broadcast({"type": "turn_cancelled", "session_id": self._session_id})
@@ -239,14 +257,18 @@ class BlenderACPSessionManager:
     async def undo_steps(self, steps: int = 1) -> dict[str, Any]:
         if self._blender is None:
             raise IPCClientError("ERR_DISCONNECTED", "Blender IPC client is not initialized.")
-        resp = await self._blender.call("history.undo", {"action": "undo", "steps": max(1, int(steps))})
+        req_steps = max(1, int(steps))
+        resp = await self._blender.call("history.undo", {"action": "undo", "steps": req_steps})
+        data = resp.get("data")
+        applied = data.get("steps_applied", req_steps) if isinstance(data, dict) else req_steps
         await self._broadcast(
             {
                 "type": "blender_undo",
                 "ok": bool(resp.get("ok")),
-                "steps": steps,
-                "data": resp.get("data"),
+                "steps": applied,
+                "data": data,
                 "error": resp.get("error"),
+                "blender_version": self._blender.blender_version,
                 "blender_rev": self._blender.latest_rev,
                 "blender_ctx": self._blender.latest_ctx,
             }
@@ -273,13 +295,17 @@ class BlenderACPSessionManager:
 
     async def _ensure_acp_session(self) -> None:
         if self._acp is None or not self._acp.running:
-            self._acp = ACPClient(
+            if self._acp is not None:
+                await self._acp.close()
+                self._acp = None
+            acp = ACPClient(
                 self.agent_cmd,
                 cwd=str(self.cwd),
                 on_update=self._on_acp_update,
                 on_permission=self._on_acp_permission,
             )
-            await self._acp.start()
+            await acp.start()
+            self._acp = acp
             self._session_id = None
 
         if self._session_id is None:
@@ -287,7 +313,10 @@ class BlenderACPSessionManager:
                 cwd=str(self.cwd),
                 mcp_servers=[self.build_mcp_server_entry()],
             )
-            self._session_id = str(res["sessionId"])
+            sid = res.get("sessionId")
+            if not isinstance(sid, str) or not sid:
+                raise ACPError(f"ACP session/new did not return a valid sessionId: {res!r}")
+            self._session_id = sid
 
     async def _query_undo_depth(self) -> int | None:
         if self._blender is None or not self._blender.connected:
@@ -300,17 +329,33 @@ class BlenderACPSessionManager:
             return None
         return None
 
+    async def _on_blender_reconnect(self) -> None:
+        if self._blender is None:
+            return
+        await self._broadcast(
+            {
+                "type": "blender_ctx",
+                "blender_connected": True,
+                "blender_version": self._blender.blender_version,
+                "blender_rev": self._blender.latest_rev,
+                "blender_ctx": self._blender.latest_ctx,
+            }
+        )
+
     async def _on_blender_ctx_changed(self, rev: int, ctx: dict[str, Any]) -> None:
         await self._broadcast(
             {
                 "type": "blender_ctx",
                 "blender_connected": True,
+                "blender_version": self._blender.blender_version if self._blender else None,
                 "blender_rev": rev,
                 "blender_ctx": ctx,
             }
         )
 
     async def _on_acp_update(self, session_id: str, update: dict[str, Any]) -> None:
+        if self._session_id is not None and session_id != self._session_id:
+            return
         entry = {"kind": "acp_update", "session_id": session_id, "update": update}
         self._append_timeline(entry)
         await self._broadcast({"type": "acp_update", "session_id": session_id, "update": update})
@@ -319,9 +364,22 @@ class BlenderACPSessionManager:
         # Optional auto-approve for strictly read-only Blender MCP tools
         if self.auto_approve_readonly and self._is_readonly_blender_permission(params):
             options = params.get("options") or []
+            allow_once_id: str | None = None
+            allow_always_id: str | None = None
             for opt in options:
-                if opt.get("kind") in ("allow_once", "allow_always") and opt.get("optionId"):
-                    return {"outcome": {"outcome": "selected", "optionId": opt["optionId"]}}
+                if not isinstance(opt, dict):
+                    continue
+                opt_id = opt.get("optionId")
+                kind = opt.get("kind")
+                if not opt_id:
+                    continue
+                if kind == "allow_once" and allow_once_id is None:
+                    allow_once_id = str(opt_id)
+                elif kind == "allow_always" and allow_always_id is None:
+                    allow_always_id = str(opt_id)
+            chosen_id = allow_once_id or allow_always_id
+            if chosen_id is not None:
+                return {"outcome": {"outcome": "selected", "optionId": chosen_id}}
 
         perm_id = f"perm_{uuid.uuid4().hex[:8]}"
         loop = asyncio.get_running_loop()
@@ -330,23 +388,25 @@ class BlenderACPSessionManager:
 
         await self._broadcast(
             {
+                **params,
                 "type": "permission_request",
                 "perm_id": perm_id,
-                **params,
             }
         )
         return await fut
 
-    @staticmethod
-    def _is_readonly_blender_permission(params: dict[str, Any]) -> bool:
+    def _is_readonly_blender_permission(self, params: dict[str, Any]) -> bool:
         tool_call = params.get("toolCall")
         if not isinstance(tool_call, dict):
             return False
-        raw_name = str(tool_call.get("title") or tool_call.get("name") or "")
-        for ro in READ_ONLY_BLENDER_TOOLS:
-            if raw_name == ro or raw_name.endswith(f"/{ro}") or raw_name.endswith(f"__{ro}"):
-                return True
-        return False
+        raw_name = str(tool_call.get("name") or tool_call.get("title") or "").strip()
+        srv = self.mcp_server_name
+        allowed_exact = {
+            name
+            for ro in READ_ONLY_BLENDER_TOOLS
+            for name in (ro, f"{srv}/{ro}", f"{srv}__{ro}", f"mcp__{srv}__{ro}")
+        }
+        return raw_name in allowed_exact
 
     def _append_timeline(self, item: dict[str, Any]) -> None:
         self._timeline.append(item)
@@ -354,11 +414,18 @@ class BlenderACPSessionManager:
             del self._timeline[:100]
 
     async def _broadcast(self, event: dict[str, Any]) -> None:
-        dead: list[EventSink] = []
-        for sink in list(self._subscribers):
+        sinks = list(self._subscribers)
+        if not sinks:
+            return
+
+        async def _deliver(sink: EventSink) -> EventSink | None:
             try:
-                await sink(event)
+                await asyncio.wait_for(sink(event), timeout=2.0)
+                return None
             except Exception:
-                dead.append(sink)
-        for sink in dead:
-            self._subscribers.discard(sink)
+                return sink
+
+        results = await asyncio.gather(*(_deliver(s) for s in sinks))
+        for dead_sink in results:
+            if dead_sink is not None:
+                self._subscribers.discard(dead_sink)

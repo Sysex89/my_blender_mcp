@@ -58,14 +58,18 @@ def handle_scene_batch(args: dict[str, Any]) -> dict[str, Any]:
     with AgentUndoTransaction(label=undo_label, rollback_on_error=rollback_on_error):
         for idx, step in enumerate(steps):
             op_name = step["op"]
-            if op_name == "scene.batch":
-                raise HandlerError("ERR_VALIDATION", "Nested scene.batch calls are forbidden.")
-            handler = DISPATCH.get(op_name)
-            if handler is None:
-                raise HandlerError("ERR_NOT_FOUND", f"Unsupported batch op '{op_name}'.")
-
-            resolved_args = resolve_batch_refs(step["args"], results)
             try:
+                if op_name == "scene.batch":
+                    raise HandlerError("ERR_VALIDATION", "Nested scene.batch calls are forbidden.")
+                if op_name == "history.undo":
+                    raise HandlerError("ERR_VALIDATION", "history.undo cannot be called inside scene.batch.")
+                handler = DISPATCH.get(op_name)
+                if handler is None:
+                    raise HandlerError("ERR_NOT_FOUND", f"Unsupported batch op '{op_name}'.")
+
+                resolved_args = resolve_batch_refs(step["args"], results)
+                if op_name == "io.transfer" and "_workspace_roots" in args and "_workspace_roots" not in resolved_args:
+                    resolved_args = {**resolved_args, "_workspace_roots": args["_workspace_roots"]}
                 step_out = handler(resolved_args)
             except HandlerError as exc:
                 exc.step = idx  # type: ignore[attr-defined]

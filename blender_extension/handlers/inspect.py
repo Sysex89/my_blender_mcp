@@ -3,6 +3,7 @@ from __future__ import annotations
 from typing import Any
 
 import bpy
+from mathutils import Quaternion, Vector
 
 from .. import compat
 from ..errors import HandlerError
@@ -63,6 +64,10 @@ def _inspect_scene_tree(args: dict[str, Any]) -> dict[str, Any]:
 
     items = []
     for obj in page:
+        try:
+            visible = obj.visible_get()
+        except RuntimeError:
+            visible = not obj.hide_viewport
         entry: dict[str, Any] = {
             "name": obj.name,
             "type": obj.type,
@@ -71,14 +76,15 @@ def _inspect_scene_tree(args: dict[str, Any]) -> dict[str, Any]:
             "parent": obj.parent.name if obj.parent else None,
             "collections": [c.name for c in obj.users_collection],
             "modifiers": [m.type for m in obj.modifiers],
-            "visible": obj.visible_get(),
+            "visible": visible,
         }
         if include_eval and obj.type == "MESH" and depsgraph is not None:
             ev = obj.evaluated_get(depsgraph)
             tmp = ev.to_mesh()
             try:
-                entry["eval_verts"] = len(tmp.vertices)
-                entry["eval_faces"] = len(tmp.polygons)
+                if tmp is not None:
+                    entry["eval_verts"] = len(tmp.vertices)
+                    entry["eval_faces"] = len(tmp.polygons)
             finally:
                 ev.to_mesh_clear()
         items.append(entry)
@@ -100,12 +106,25 @@ def _inspect_object_detail(args: dict[str, Any]) -> dict[str, Any]:
             m_info["inputs"] = compat.read_geonodes_modifier_inputs(m)
         mods.append(m_info)
 
+    rot_mode = getattr(obj, "rotation_mode", "XYZ")
+    if rot_mode == "QUATERNION":
+        eul = obj.rotation_quaternion.to_euler("XYZ")
+    elif rot_mode == "AXIS_ANGLE":
+        aa = obj.rotation_axis_angle
+        axis = Vector((aa[1], aa[2], aa[3]))
+        if axis.length_squared > 1e-12:
+            eul = Quaternion(axis.normalized(), aa[0]).to_euler("XYZ")
+        else:
+            eul = (0.0, 0.0, 0.0)
+    else:
+        eul = obj.rotation_euler
+
     detail: dict[str, Any] = {
         "scope": "object_detail",
         "name": obj.name,
         "type": obj.type,
         "loc": _q3(obj.location),
-        "rot_euler_deg": [round(float(a) * 57.2957795, 3) for a in obj.rotation_euler],
+        "rot_euler_deg": [round(float(a) * 57.2957795, 3) for a in eul],
         "scale": _q3(obj.scale),
         "dims": _q3(obj.dimensions),
         "parent": obj.parent.name if obj.parent else None,
@@ -155,12 +174,13 @@ def _inspect_node_graph(args: dict[str, Any]) -> dict[str, Any]:
     owner, tree = compat.get_or_create_node_tree(domain, target, create_if_missing=False)
     nodes_out = []
     for n in tree.nodes:
-        inputs = {}
+        inputs: dict[str, Any] = {}
         for s in n.inputs:
             if not getattr(s, "enabled", True) or s.is_linked:
                 continue
             if hasattr(s, "default_value"):
-                inputs[s.name] = compat._serialize_rna_value(s.default_value)
+                key = s.name if s.name not in inputs else f"{s.name} ({s.identifier})"
+                inputs[key] = compat._serialize_rna_value(s.default_value)
         nodes_out.append(
             {
                 "id": n.name,
@@ -345,7 +365,19 @@ def _inspect_animation_detail(args: dict[str, Any]) -> dict[str, Any]:
 
     obj = compat.require_object(target)
     tracks = []
-    for label, id_block in (("object", obj), ("data", obj.data)):
+    scan_blocks: list[tuple[str, Any]] = [("object", obj), ("data", obj.data)]
+    if obj.data is not None:
+        sk = getattr(obj.data, "shape_keys", None)
+        if sk is not None:
+            scan_blocks.append(("shape_keys", sk))
+        for mat in getattr(obj.data, "materials", []):
+            if mat is not None:
+                scan_blocks.append((f"material:{mat.name}", mat))
+                nt = getattr(mat, "node_tree", None)
+                if nt is not None:
+                    scan_blocks.append((f"material_nodes:{mat.name}", nt))
+
+    for label, id_block in scan_blocks:
         if id_block is None:
             continue
         _, fcs = compat.find_fcurves(id_block)
@@ -373,18 +405,21 @@ def _inspect_blend_audit(args: dict[str, Any]) -> dict[str, Any]:
     roots = _load_workspace_roots(args)
     resolved = _resolve_sandboxed_path(target, "blend", "import", roots)
 
-    with bpy.data.libraries.load(str(resolved), link=False) as (data_from, _):
-        summary = {
-            "scenes": list(data_from.scenes),
-            "collections": list(data_from.collections),
-            "objects": list(data_from.objects),
-            "meshes": list(data_from.meshes),
-            "materials": list(data_from.materials),
-            "node_groups": list(data_from.node_groups),
-            "armatures": list(data_from.armatures),
-            "actions": list(data_from.actions),
-            "images": list(data_from.images),
-        }
+    try:
+        with bpy.data.libraries.load(str(resolved), link=False) as (data_from, _):
+            summary = {
+                "scenes": list(data_from.scenes),
+                "collections": list(data_from.collections),
+                "objects": list(data_from.objects),
+                "meshes": list(data_from.meshes),
+                "materials": list(data_from.materials),
+                "node_groups": list(data_from.node_groups),
+                "armatures": list(data_from.armatures),
+                "actions": list(data_from.actions),
+                "images": list(data_from.images),
+            }
+    except (OSError, RuntimeError) as exc:
+        raise HandlerError("ERR_VALIDATION", f"Failed to audit .blend file '{resolved.name}': {exc}") from exc
 
     return {
         "scope": "blend_audit",
@@ -438,13 +473,19 @@ def handle_scene_inspect(args: dict[str, Any]) -> dict[str, Any]:
     if scope == "render_settings":
         sc = bpy.context.scene
         r = sc.render
+        if r.engine == "CYCLES":
+            samples = getattr(getattr(sc, "cycles", None), "samples", None)
+        elif r.engine in ("BLENDER_EEVEE", "BLENDER_EEVEE_NEXT"):
+            samples = getattr(getattr(sc, "eevee", None), "taa_render_samples", None)
+        else:
+            samples = None
         return {
             "scope": "render_settings",
             "engine": r.engine,
             "resolution": [r.resolution_x, r.resolution_y],
             "percentage": r.resolution_percentage,
             "active_camera": sc.camera.name if sc.camera else None,
-            "samples": getattr(sc.cycles, "samples", None) if r.engine == "CYCLES" else getattr(sc.eevee, "taa_render_samples", None),
+            "samples": samples,
         }
     if scope == "undo_stack":
         return {"scope": "undo_stack", **handle_history_undo({"action": "inspect_stack"})}

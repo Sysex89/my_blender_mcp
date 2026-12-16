@@ -50,6 +50,7 @@ class ACPClient:
         self._proc: asyncio.subprocess.Process | None = None
         self._reader_task: asyncio.Task[None] | None = None
         self._stderr_task: asyncio.Task[None] | None = None
+        self._agent_request_tasks: set[asyncio.Task[None]] = set()
         self._write_lock = asyncio.Lock()
         self._req_id = 0
         self._pending: dict[int, asyncio.Future[dict[str, Any]]] = {}
@@ -61,7 +62,12 @@ class ACPClient:
 
     @property
     def running(self) -> bool:
-        return self._proc is not None and self._proc.returncode is None
+        return (
+            self._proc is not None
+            and self._proc.returncode is None
+            and self._reader_task is not None
+            and not self._reader_task.done()
+        )
 
     async def start(self, *, init_timeout_s: float = 20.0) -> dict[str, Any]:
         """Spawns the ACP agent subprocess and performs the ACP initialize handshake."""
@@ -81,18 +87,22 @@ class ACPClient:
         self._reader_task = asyncio.create_task(self._stdout_loop(), name="acp-stdout-reader")
         self._stderr_task = asyncio.create_task(self._stderr_loop(), name="acp-stderr-reader")
 
-        result = await self.request(
-            "initialize",
-            {
-                "protocolVersion": ACP_PROTOCOL_VERSION,
-                "clientInfo": {
-                    "name": self.client_name,
-                    "version": self.client_version,
+        try:
+            result = await self.request(
+                "initialize",
+                {
+                    "protocolVersion": ACP_PROTOCOL_VERSION,
+                    "clientInfo": {
+                        "name": self.client_name,
+                        "version": self.client_version,
+                    },
+                    "clientCapabilities": {},
                 },
-                "clientCapabilities": {},
-            },
-            timeout_s=init_timeout_s,
-        )
+                timeout_s=init_timeout_s,
+            )
+        except Exception:
+            await self.close()
+            raise
         self.agent_info = result.get("agentInfo") or result.get("serverInfo") or {}
         self.agent_capabilities = result.get("agentCapabilities") or result.get("capabilities") or {}
         return result
@@ -148,31 +158,33 @@ class ACPClient:
         fut: asyncio.Future[dict[str, Any]] = loop.create_future()
         self._pending[req_id] = fut
 
-        await self._write_message(
-            {
-                "jsonrpc": "2.0",
-                "id": req_id,
-                "method": method,
-                "params": params,
-            }
-        )
-
         try:
+            await self._write_message(
+                {
+                    "jsonrpc": "2.0",
+                    "id": req_id,
+                    "method": method,
+                    "params": params,
+                }
+            )
             if timeout_s is None:
                 resp = await fut
             else:
                 resp = await asyncio.wait_for(fut, timeout=timeout_s)
         except asyncio.TimeoutError as exc:
-            self._pending.pop(req_id, None)
             raise ACPError(f"ACP request '{method}' timed out after {timeout_s:.1f}s.") from exc
+        finally:
+            self._pending.pop(req_id, None)
 
         if "error" in resp and resp["error"] is not None:
             err = resp["error"]
-            raise ACPError(
-                str(err.get("message", f"ACP error in '{method}'")),
-                code=err.get("code"),
-                data=err.get("data"),
-            )
+            if isinstance(err, dict):
+                raise ACPError(
+                    str(err.get("message", f"ACP error in '{method}'")),
+                    code=err.get("code"),
+                    data=err.get("data"),
+                )
+            raise ACPError(str(err))
         result = resp.get("result")
         return result if isinstance(result, dict) else {"value": result}
 
@@ -198,14 +210,22 @@ class ACPClient:
                     proc.stdin.close()
                 except OSError:
                     pass
-            proc.terminate()
             try:
-                await asyncio.wait_for(proc.wait(), timeout=3.0)
-            except asyncio.TimeoutError:
-                proc.kill()
-                await proc.wait()
+                proc.terminate()
+                try:
+                    await asyncio.wait_for(proc.wait(), timeout=3.0)
+                except asyncio.TimeoutError:
+                    try:
+                        proc.kill()
+                    except ProcessLookupError:
+                        pass
+                    await proc.wait()
+            except ProcessLookupError:
+                pass
 
-        for task in (self._reader_task, self._stderr_task):
+        req_tasks = list(self._agent_request_tasks)
+        self._agent_request_tasks.clear()
+        for task in (*req_tasks, self._reader_task, self._stderr_task):
             if task is not None and not task.done():
                 task.cancel()
                 try:
@@ -221,13 +241,16 @@ class ACPClient:
     # ------------------------------------------------------------------
 
     async def _write_message(self, payload: dict[str, Any]) -> None:
-        proc = self._proc
-        if proc is None or proc.stdin is None or proc.stdin.is_closing():
-            raise ACPError("ACP agent stdin is closed.")
         line = (json.dumps(payload, separators=(",", ":"), ensure_ascii=False) + "\n").encode("utf-8")
         async with self._write_lock:
-            proc.stdin.write(line)
-            await proc.stdin.drain()
+            proc = self._proc
+            if proc is None or proc.stdin is None or proc.stdin.is_closing():
+                raise ACPError("ACP agent stdin is closed.")
+            try:
+                proc.stdin.write(line)
+                await proc.stdin.drain()
+            except (OSError, BrokenPipeError, ConnectionResetError) as exc:
+                raise ACPError(f"Failed writing to ACP agent stdin: {exc}") from exc
 
     async def _stdout_loop(self) -> None:
         proc = self._proc
@@ -250,6 +273,8 @@ class ACPClient:
                 await self._dispatch_incoming(msg)
         except asyncio.CancelledError:
             return
+        except (ValueError, OSError) as exc:
+            self._fail_pending(f"ACP stdout loop error: {exc}")
         except Exception as exc:
             self._fail_pending(f"ACP stdout loop error: {exc}")
         finally:
@@ -272,7 +297,7 @@ class ACPClient:
                     self.stderr_tail.append(line)
                     if len(self.stderr_tail) > 50:
                         del self.stderr_tail[:25]
-        except asyncio.CancelledError:
+        except (asyncio.CancelledError, ValueError, OSError):
             return
 
     async def _dispatch_incoming(self, msg: dict[str, Any]) -> None:
@@ -297,14 +322,19 @@ class ACPClient:
                 session_id = str(params.get("sessionId", ""))
                 update = params.get("update")
                 if isinstance(update, dict):
-                    res = self._on_update(session_id, update)
-                    if inspect.isawaitable(res):
-                        await res
+                    try:
+                        res = self._on_update(session_id, update)
+                        if inspect.isawaitable(res):
+                            await res
+                    except Exception as exc:
+                        print(f"[blender-mcp-acp] on_update error: {exc}", file=sys.stderr)
             return
 
         # Incoming JSON-RPC request from agent to client (needs a response!)
         req_id = msg["id"]
-        asyncio.create_task(self._handle_agent_request(req_id, method, params))
+        task = asyncio.create_task(self._handle_agent_request(req_id, method, params))
+        self._agent_request_tasks.add(task)
+        task.add_done_callback(self._agent_request_tasks.discard)
 
     async def _handle_agent_request(
         self,

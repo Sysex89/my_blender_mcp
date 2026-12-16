@@ -4,10 +4,38 @@ import math
 from typing import Any
 
 import bpy
-from mathutils import Matrix, Vector
+from mathutils import Euler, Matrix, Quaternion, Vector
 
 from .. import compat
 from ..errors import HandlerError
+
+
+def _obj_rot_matrix(obj: bpy.types.Object) -> Matrix:
+    mode = getattr(obj, "rotation_mode", "XYZ")
+    if mode == "QUATERNION":
+        return obj.rotation_quaternion.to_matrix().to_4x4()
+    if mode == "AXIS_ANGLE":
+        aa = obj.rotation_axis_angle
+        axis = Vector((aa[1], aa[2], aa[3]))
+        if axis.length_squared <= 1e-12:
+            return Matrix.Identity(4)
+        return Matrix.Rotation(aa[0], 4, axis.normalized())
+    return obj.rotation_euler.to_matrix().to_4x4()
+
+
+def _set_obj_rotation_from_euler(obj: bpy.types.Object, eul: Euler) -> None:
+    mode = getattr(obj, "rotation_mode", "XYZ")
+    if mode == "QUATERNION":
+        obj.rotation_quaternion = eul.to_quaternion()
+    elif mode == "AXIS_ANGLE":
+        q = eul.to_quaternion()
+        axis, angle = q.to_axis_angle()
+        if axis.length_squared <= 1e-12:
+            obj.rotation_axis_angle = (0.0, 0.0, 1.0, 0.0)
+        else:
+            obj.rotation_axis_angle = (angle, axis.x, axis.y, axis.z)
+    else:
+        obj.rotation_euler = eul
 
 
 def _apply_data_transform(obj: bpy.types.Object, *, apply_loc: bool, apply_rot: bool, apply_scale: bool) -> None:
@@ -18,19 +46,33 @@ def _apply_data_transform(obj: bpy.types.Object, *, apply_loc: bool, apply_rot: 
     if obj.data.users > 1:
         obj.data = obj.data.copy()
 
-    t_mat = Matrix.Translation(obj.location) if apply_loc else Matrix.Identity(4)
-    r_mat = obj.rotation_euler.to_matrix().to_4x4() if apply_rot else Matrix.Identity(4)
-    s_mat = Matrix.Diagonal((obj.scale.x, obj.scale.y, obj.scale.z, 1.0)) if apply_scale else Matrix.Identity(4)
+    loc = obj.location.copy()
+    rot_mat = _obj_rot_matrix(obj)
+    scale_mat = Matrix.Diagonal((obj.scale.x, obj.scale.y, obj.scale.z, 1.0))
 
-    bake = t_mat @ r_mat @ s_mat
+    m_orig = Matrix.Translation(loc) @ rot_mat @ scale_mat
+    m_rem = (
+        (Matrix.Identity(4) if apply_loc else Matrix.Translation(loc))
+        @ (Matrix.Identity(4) if apply_rot else rot_mat)
+        @ (Matrix.Identity(4) if apply_scale else scale_mat)
+    )
+    bake = m_rem.inverted_safe() @ m_orig
     obj.data.transform(bake)
+    if bake.determinant() < 0.0 and obj.type == "MESH" and hasattr(obj.data, "flip_normals"):
+        obj.data.flip_normals()
     if hasattr(obj.data, "update"):
         obj.data.update()
 
     if apply_loc:
         obj.location = Vector((0.0, 0.0, 0.0))
     if apply_rot:
-        obj.rotation_euler = (0.0, 0.0, 0.0)
+        mode = getattr(obj, "rotation_mode", "XYZ")
+        if mode == "QUATERNION":
+            obj.rotation_quaternion = (1.0, 0.0, 0.0, 0.0)
+        elif mode == "AXIS_ANGLE":
+            obj.rotation_axis_angle = (0.0, 0.0, 1.0, 0.0)
+        else:
+            obj.rotation_euler = (0.0, 0.0, 0.0)
     if apply_scale:
         obj.scale = Vector((1.0, 1.0, 1.0))
 
@@ -38,6 +80,8 @@ def _apply_data_transform(obj: bpy.types.Object, *, apply_loc: bool, apply_rot: 
 def _set_origin_pure_data(obj: bpy.types.Object, mode: str) -> list[float]:
     if obj.data is None or not hasattr(obj.data, "transform"):
         raise HandlerError("ERR_VALIDATION", f"Object '{obj.name}' ({obj.type}) cannot shift data origin.")
+    if bpy.context.view_layer:
+        bpy.context.view_layer.update()
     if obj.data.users > 1:
         obj.data = obj.data.copy()
 
@@ -57,8 +101,8 @@ def _set_origin_pure_data(obj: bpy.types.Object, mode: str) -> list[float]:
     if hasattr(obj.data, "update"):
         obj.data.update()
 
-    world_shift = obj.matrix_world.to_3x3() @ local_delta
-    obj.location = obj.location + world_shift
+    parent_shift = obj.matrix_basis.to_3x3() @ local_delta
+    obj.location = obj.location + parent_shift
     return [obj.location.x, obj.location.y, obj.location.z]
 
 
@@ -76,7 +120,26 @@ def handle_object_manage(args: dict[str, Any]) -> dict[str, Any]:
                 obj.location = (obj.location + v) if rel else v
             if cmd.get("rot_euler_deg") is not None:
                 e = compat.euler_deg_to_rad(cmd["rot_euler_deg"])
-                if rel:
+                mode = getattr(obj, "rotation_mode", "XYZ")
+                if mode == "QUATERNION":
+                    if rel:
+                        cur = obj.rotation_quaternion.to_euler("XYZ")
+                        _set_obj_rotation_from_euler(obj, Euler((cur.x + e.x, cur.y + e.y, cur.z + e.z), "XYZ"))
+                    else:
+                        _set_obj_rotation_from_euler(obj, e)
+                elif mode == "AXIS_ANGLE":
+                    if rel:
+                        aa = obj.rotation_axis_angle
+                        axis = Vector((aa[1], aa[2], aa[3]))
+                        cur = (
+                            Quaternion(axis.normalized(), aa[0]).to_euler("XYZ")
+                            if axis.length_squared > 1e-12
+                            else Euler((0.0, 0.0, 0.0), "XYZ")
+                        )
+                        _set_obj_rotation_from_euler(obj, Euler((cur.x + e.x, cur.y + e.y, cur.z + e.z), "XYZ"))
+                    else:
+                        _set_obj_rotation_from_euler(obj, e)
+                elif rel:
                     obj.rotation_euler = (
                         obj.rotation_euler.x + e.x,
                         obj.rotation_euler.y + e.y,
@@ -97,7 +160,8 @@ def handle_object_manage(args: dict[str, Any]) -> dict[str, Any]:
                 apply_scale=bool(cmd.get("apply_scale", False)),
             )
             updated.append(obj.name)
-        bpy.context.view_layer.update()
+        if bpy.context.view_layer:
+            bpy.context.view_layer.update()
         return {"action": action, "targets": updated}
 
     if action == "parent":
@@ -107,6 +171,15 @@ def handle_object_manage(args: dict[str, Any]) -> dict[str, Any]:
         children = []
         for name in cmd["children"]:
             child = compat.require_object(name)
+            if parent_obj is not None:
+                anc = parent_obj
+                while anc is not None:
+                    if anc == child:
+                        raise HandlerError(
+                            "ERR_VALIDATION",
+                            f"Cannot parent '{child.name}' to '{parent_obj.name}': would create a parent cycle.",
+                        )
+                    anc = anc.parent
             saved_world = child.matrix_world.copy()
             child.parent = parent_obj
             if parent_obj is not None:
@@ -117,7 +190,8 @@ def handle_object_manage(args: dict[str, Any]) -> dict[str, Any]:
             elif keep_xform:
                 child.matrix_world = saved_world
             children.append(child.name)
-        bpy.context.view_layer.update()
+        if bpy.context.view_layer:
+            bpy.context.view_layer.update()
         return {"action": action, "parent": parent_name, "children": children}
 
     if action == "collection_link":
@@ -142,6 +216,8 @@ def handle_object_manage(args: dict[str, Any]) -> dict[str, Any]:
             col.objects.link(dup)
         if not dup.users_collection:
             compat.link_object(dup)
+        if bpy.context.view_layer:
+            bpy.context.view_layer.update()
         return {"action": action, "name": dup.name, "source": src.name}
 
     if action == "delete":
@@ -173,7 +249,8 @@ def handle_object_manage(args: dict[str, Any]) -> dict[str, Any]:
         for name in cmd["targets"]:
             obj = compat.require_object(name)
             origins[obj.name] = _set_origin_pure_data(obj, cmd["mode"])
-        bpy.context.view_layer.update()
+        if bpy.context.view_layer:
+            bpy.context.view_layer.update()
         return {"action": action, "mode": cmd["mode"], "origins": origins}
 
     if action == "assign_material":
@@ -242,12 +319,16 @@ def handle_object_manage(args: dict[str, Any]) -> dict[str, Any]:
             cam_data.dof.aperture_fstop = float(cmd.get("dof_fstop", 2.8))
             if dof_target is not None:
                 cam_data.dof.focus_object = compat.require_object(dof_target)
+            else:
+                cam_data.dof.focus_object = None
             if dof_dist is not None:
                 cam_data.dof.focus_distance = float(dof_dist)
 
         col = compat.link_object(cam_obj, cmd.get("collection"))
         if cmd.get("set_active", True):
             bpy.context.scene.camera = cam_obj
+        if bpy.context.view_layer:
+            bpy.context.view_layer.update()
         return {"action": action, "name": cam_obj.name, "collection": col.name}
 
     if action == "configure_camera":
@@ -267,20 +348,37 @@ def handle_object_manage(args: dict[str, Any]) -> dict[str, Any]:
             cam_data.clip_start = float(cmd["clip_start"])
         if cmd.get("clip_end") is not None:
             cam_data.clip_end = float(cmd["clip_end"])
-        if cmd.get("dof_enabled") is not None:
-            cam_data.dof.use_dof = bool(cmd["dof_enabled"])
+
+        explicit_dof = cmd.get("dof_enabled")
         if cmd.get("dof_target") is not None:
-            cam_data.dof.use_dof = True
+            if explicit_dof is None:
+                cam_data.dof.use_dof = True
             cam_data.dof.focus_object = compat.require_object(cmd["dof_target"])
         if cmd.get("dof_distance") is not None:
-            cam_data.dof.use_dof = True
+            if explicit_dof is None:
+                cam_data.dof.use_dof = True
+            if cmd.get("dof_target") is None:
+                cam_data.dof.focus_object = None
             cam_data.dof.focus_distance = float(cmd["dof_distance"])
+        if explicit_dof is not None:
+            cam_data.dof.use_dof = bool(explicit_dof)
         if cmd.get("dof_fstop") is not None:
             cam_data.dof.aperture_fstop = float(cmd["dof_fstop"])
         if cmd.get("look_at") is not None:
-            cam_obj.rotation_euler = compat.look_at_rotation(cam_obj.matrix_world.translation, Vector(cmd["look_at"]))
+            if bpy.context.view_layer:
+                bpy.context.view_layer.update()
+            world_rot = compat.look_at_rotation(cam_obj.matrix_world.translation, Vector(cmd["look_at"]))
+            if cam_obj.parent is not None:
+                parent_mat = (cam_obj.parent.matrix_world @ cam_obj.matrix_parent_inverse).to_3x3()
+                local_mat = parent_mat.inverted_safe() @ world_rot.to_matrix()
+                local_eul = local_mat.to_euler("XYZ")
+            else:
+                local_eul = world_rot
+            _set_obj_rotation_from_euler(cam_obj, local_eul)
         if cmd.get("set_active") is True:
             bpy.context.scene.camera = cam_obj
+        if bpy.context.view_layer:
+            bpy.context.view_layer.update()
         return {"action": action, "name": cam_obj.name}
 
     if action == "create_light":
@@ -306,6 +404,8 @@ def handle_object_manage(args: dict[str, Any]) -> dict[str, Any]:
         elif cmd.get("rot_euler_deg") is not None:
             light_obj.rotation_euler = compat.euler_deg_to_rad(cmd["rot_euler_deg"])
         col = compat.link_object(light_obj, cmd.get("collection"))
+        if bpy.context.view_layer:
+            bpy.context.view_layer.update()
         return {"action": action, "name": light_obj.name, "light_type": ltype, "collection": col.name}
 
     if action == "create_empty":
@@ -315,6 +415,8 @@ def handle_object_manage(args: dict[str, Any]) -> dict[str, Any]:
         empty_obj.location = Vector(cmd.get("loc", (0.0, 0.0, 0.0)))
         empty_obj.rotation_euler = compat.euler_deg_to_rad(cmd.get("rot_euler_deg", (0.0, 0.0, 0.0)))
         col = compat.link_object(empty_obj, cmd.get("collection"))
+        if bpy.context.view_layer:
+            bpy.context.view_layer.update()
         return {"action": action, "name": empty_obj.name, "collection": col.name}
 
     raise HandlerError("ERR_VALIDATION", f"Unknown object.manage action '{action}'.")

@@ -12,6 +12,7 @@ from mathutils import Euler, Vector
 
 from .. import compat
 from ..errors import HandlerError
+from ..transaction import window_override
 
 _GEOMETRY_TYPES = {"MESH", "CURVE", "SURFACE", "META", "FONT", "VOLUME", "ARMATURE"}
 
@@ -64,11 +65,17 @@ def _collect_focus_objects(focus_names: list[str] | None) -> list[bpy.types.Obje
     vl = bpy.context.view_layer
     if vl is None:
         return []
-    return [
-        obj
-        for obj in vl.objects
-        if obj.type in _GEOMETRY_TYPES and obj.visible_get()
-    ]
+    res: list[bpy.types.Object] = []
+    for obj in vl.objects:
+        if obj.type not in _GEOMETRY_TYPES:
+            continue
+        try:
+            vis = obj.visible_get()
+        except RuntimeError:
+            vis = not obj.hide_viewport
+        if vis:
+            res.append(obj)
+    return res
 
 
 def _combined_world_aabb(objs: list[bpy.types.Object]) -> tuple[Vector, Vector]:
@@ -214,7 +221,7 @@ def handle_viewport_capture(args: dict[str, Any]) -> dict[str, Any]:
     img_cfg = render.image_settings
 
     # Snapshot all scene/render state restored unconditionally in finally
-    saved_render = {
+    saved_render: dict[str, Any] = {
         "camera": scene.camera,
         "engine": render.engine,
         "res_x": render.resolution_x,
@@ -227,11 +234,28 @@ def handle_viewport_capture(args: dict[str, Any]) -> dict[str, Any]:
         "quality": img_cfg.quality,
         "compression": img_cfg.compression,
     }
+    if hasattr(img_cfg, "media_type"):
+        saved_render["media_type"] = img_cfg.media_type
+    if hasattr(render, "use_border"):
+        saved_render["use_border"] = render.use_border
+    if hasattr(render, "use_sequencer"):
+        saved_render["use_sequencer"] = render.use_sequencer
+
+    saved_display_shading: dict[str, Any] | None = None
+    disp_shading = getattr(getattr(scene, "display", None), "shading", None)
+    if disp_shading is not None:
+        saved_display_shading = {
+            "light": getattr(disp_shading, "light", None),
+            "color_type": getattr(disp_shading, "color_type", None),
+            "type": getattr(disp_shading, "type", None),
+        }
 
     saved_space: dict[str, Any] | None = None
     tmp_cam_obj: bpy.types.Object | None = None
     tmp_cam_data: bpy.types.Camera | None = None
 
+    if bpy.context.view_layer:
+        bpy.context.view_layer.update()
     focus_objs = _collect_focus_objects(args.get("focus_objects"))
     cam_loc_out: list[float] | None = None
     cam_target_out: list[float] | None = None
@@ -269,17 +293,39 @@ def handle_viewport_capture(args: dict[str, Any]) -> dict[str, Any]:
             cam_target_out = [round(target_pt.x, 4), round(target_pt.y, 4), round(target_pt.z, 4)]
         else:
             assert view3d is not None
-            r3d = view3d[1].spaces.active.region_3d
-            inv = r3d.view_matrix.inverted_safe().translation
+            space = view3d[1].spaces.active
+            r3d = space.region_3d
+            view_inv = r3d.view_matrix.inverted_safe()
+            inv = view_inv.translation
             tgt = r3d.view_location
             cam_loc_out = [round(inv.x, 4), round(inv.y, 4), round(inv.z, 4)]
             cam_target_out = [round(tgt.x, 4), round(tgt.y, 4), round(tgt.z, 4)]
+            if shading == "RENDERED":
+                tmp_cam_data = bpy.data.cameras.new(name="__mcp_capture_cam")
+                if getattr(r3d, "view_perspective", "PERSP") == "ORTHO":
+                    tmp_cam_data.type = "ORTHO"
+                    tmp_cam_data.ortho_scale = max(0.01, float(getattr(r3d, "view_distance", 6.0)) * 0.75)
+                else:
+                    tmp_cam_data.type = "PERSP"
+                    tmp_cam_data.lens = float(getattr(space, "lens", lens_mm))
+                tmp_cam_data.clip_start = float(getattr(space, "clip_start", 0.01))
+                tmp_cam_data.clip_end = float(getattr(space, "clip_end", 1000.0))
+                tmp_cam_obj = bpy.data.objects.new(name="__mcp_capture_cam", object_data=tmp_cam_data)
+                tmp_cam_obj.matrix_world = view_inv
+                scene.collection.objects.link(tmp_cam_obj)
+                scene.camera = tmp_cam_obj
 
         # 2. Configure output resolution and codec
         render.resolution_x = width
         render.resolution_y = height
         render.resolution_percentage = 100
         render.use_file_extension = False
+        if hasattr(render, "use_border"):
+            render.use_border = False
+        if hasattr(render, "use_sequencer"):
+            render.use_sequencer = False
+        if hasattr(img_cfg, "media_type"):
+            img_cfg.media_type = "IMAGE"
         img_cfg.file_format = bl_fmt
         img_cfg.color_mode = "RGB"
         if fmt in ("webp", "jpeg"):
@@ -293,7 +339,8 @@ def handle_viewport_capture(args: dict[str, Any]) -> dict[str, Any]:
 
             if shading == "RENDERED":
                 backend = f"render:{render.engine}"
-                bpy.ops.render.render("EXEC_DEFAULT", False, write_still=True)
+                with window_override():
+                    bpy.ops.render.render("EXEC_DEFAULT", False, write_still=True)
 
             elif view3d is not None and not bpy.app.background:
                 win, area, region = view3d
@@ -321,10 +368,15 @@ def handle_viewport_capture(args: dict[str, Any]) -> dict[str, Any]:
                 # Headless fallback when no VIEW_3D area exists
                 backend = "workbench_headless"
                 render.engine = "BLENDER_WORKBENCH"
-                if hasattr(scene, "display") and hasattr(scene.display, "shading"):
-                    scene.display.shading.light = "STUDIO"
-                    scene.display.shading.color_type = "MATERIAL" if shading == "MATERIAL" else "SINGLE"
-                bpy.ops.render.render("EXEC_DEFAULT", False, write_still=True)
+                if disp_shading is not None:
+                    if shading == "WIREFRAME" and hasattr(disp_shading, "type"):
+                        disp_shading.type = "WIREFRAME"
+                    elif hasattr(disp_shading, "type"):
+                        disp_shading.type = "SOLID"
+                    disp_shading.light = "STUDIO"
+                    disp_shading.color_type = "MATERIAL" if shading == "MATERIAL" else "SINGLE"
+                with window_override():
+                    bpy.ops.render.render("EXEC_DEFAULT", False, write_still=True)
 
             if not out_path.exists():
                 raise HandlerError(
@@ -354,6 +406,14 @@ def handle_viewport_capture(args: dict[str, Any]) -> dict[str, Any]:
             sp.use_local_camera = saved_space["local_cam"]
             saved_space["r3d"].view_perspective = saved_space["persp"]
 
+        if saved_display_shading is not None and disp_shading is not None:
+            if saved_display_shading["light"] is not None:
+                disp_shading.light = saved_display_shading["light"]
+            if saved_display_shading["color_type"] is not None:
+                disp_shading.color_type = saved_display_shading["color_type"]
+            if saved_display_shading["type"] is not None and hasattr(disp_shading, "type"):
+                disp_shading.type = saved_display_shading["type"]
+
         scene.camera = saved_render["camera"]
         render.engine = saved_render["engine"]
         render.resolution_x = saved_render["res_x"]
@@ -361,6 +421,12 @@ def handle_viewport_capture(args: dict[str, Any]) -> dict[str, Any]:
         render.resolution_percentage = saved_render["res_pct"]
         render.filepath = saved_render["filepath"]
         render.use_file_extension = saved_render["use_ext"]
+        if "use_border" in saved_render:
+            render.use_border = saved_render["use_border"]
+        if "use_sequencer" in saved_render:
+            render.use_sequencer = saved_render["use_sequencer"]
+        if "media_type" in saved_render:
+            img_cfg.media_type = saved_render["media_type"]
         img_cfg.file_format = saved_render["fmt"]
         img_cfg.color_mode = saved_render["color_mode"]
         img_cfg.quality = saved_render["quality"]

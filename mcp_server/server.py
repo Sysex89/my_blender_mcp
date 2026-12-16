@@ -3,6 +3,7 @@ from __future__ import annotations
 import argparse
 import asyncio
 import json
+import weakref
 from collections.abc import AsyncIterator
 from contextlib import asynccontextmanager
 from pathlib import Path
@@ -10,6 +11,7 @@ from typing import Any
 
 from mcp.server import CacheHint, Server, ServerRequestContext
 from mcp.server.stdio import stdio_server
+from mcp.shared.exceptions import MCPError
 from mcp.types import (
     CallToolRequestParams,
     CallToolResult,
@@ -44,32 +46,45 @@ def _extract_progress_token(meta: Any) -> str | int | None:
         tok = meta.get("progress_token")
         if tok is None:
             tok = meta.get("progressToken")
-        return tok if isinstance(tok, (str, int)) else None
+        return tok if isinstance(tok, (str, int)) and not isinstance(tok, bool) else None
     tok = getattr(meta, "progress_token", None)
-    return tok if isinstance(tok, (str, int)) else None
+    return tok if isinstance(tok, (str, int)) and not isinstance(tok, bool) else None
 
 
 def create_bridge(
     cfg: ServerConfig,
     *,
     get_sessions: Any | None = None,
+    on_session_error: Any | None = None,
+    on_reconnect_extra: Any | None = None,
 ) -> tuple[BlenderIPCClient, CompactSerializer]:
     serializer = CompactSerializer(CompactOptions.from_config(cfg))
 
-    async def _on_ctx_changed(rev: int, _ctx: dict[str, Any]) -> None:
-        if cfg.ctx_delivery not in ("both", "resource_push"):
-            return
+    async def _notify_sessions() -> None:
         if get_sessions is None:
             return
         for session in list(get_sessions()):
             try:
                 await session.send_resource_updated(CTX_RESOURCE_URI)
             except Exception:
-                pass
+                if on_session_error is not None:
+                    try:
+                        on_session_error(session)
+                    except Exception:
+                        pass
+
+    async def _on_ctx_changed(rev: int, _ctx: dict[str, Any]) -> None:
+        if cfg.ctx_delivery not in ("both", "resource_push"):
+            return
+        if get_sessions is None:
+            return
+        asyncio.create_task(_notify_sessions(), name="blender-mcp-ctx-push")
 
     def _on_reconnect() -> None:
         # Force full active_context snapshot on the first tool call after reconnect
         serializer.reset_session()
+        if on_reconnect_extra is not None:
+            on_reconnect_extra()
 
     client = BlenderIPCClient(
         config=cfg,
@@ -139,15 +154,48 @@ def create_server(
     *,
     manage_ipc_lifespan: bool = True,
 ) -> tuple[Server[Any], BlenderIPCClient]:
-    active_sessions: set[Any] = set()
-    subscribed_ctx_sessions: set[Any] = set()
+    active_sessions: weakref.WeakSet[Any] = weakref.WeakSet()
+    subscribed_ctx_sessions: weakref.WeakSet[Any] = weakref.WeakSet()
+    session_serializers: weakref.WeakKeyDictionary[Any, CompactSerializer] = weakref.WeakKeyDictionary()
+    compact_opts = CompactOptions.from_config(cfg)
+
+    def _track_session(session: Any) -> None:
+        if session is None:
+            return
+        try:
+            active_sessions.add(session)
+        except TypeError:
+            pass
+
+    def _get_serializer(session: Any, default_ser: CompactSerializer) -> CompactSerializer:
+        if cfg.stateless_http or session is None:
+            return CompactSerializer(compact_opts)
+        try:
+            ser = session_serializers.get(session)
+            if ser is None:
+                ser = CompactSerializer(compact_opts)
+                session_serializers[session] = ser
+            return ser
+        except TypeError:
+            return default_ser
 
     def _target_sessions() -> list[Any]:
-        if subscribed_ctx_sessions:
-            return list(subscribed_ctx_sessions)
-        return list(active_sessions)
+        return list(subscribed_ctx_sessions)
 
-    ipc_client, serializer = create_bridge(cfg, get_sessions=_target_sessions)
+    def _prune_session(session: Any) -> None:
+        subscribed_ctx_sessions.discard(session)
+        active_sessions.discard(session)
+
+    def _reset_all_serializers() -> None:
+        for ser in list(session_serializers.values()):
+            ser.reset_session()
+
+    ipc_client, default_serializer = create_bridge(
+        cfg,
+        get_sessions=_target_sessions,
+        on_session_error=_prune_session,
+        on_reconnect_extra=_reset_all_serializers,
+    )
 
     bundled_skills_dir = Path(__file__).resolve().parent / "skills"
     skill_registry = SkillRegistry(
@@ -175,14 +223,15 @@ def create_server(
         ctx: ServerRequestContext[Any],
         _params: PaginatedRequestParams | None,
     ) -> ListToolsResult:
-        active_sessions.add(ctx.session)
+        _track_session(ctx.session)
         return ListToolsResult(tools=cached_tools)
 
     async def _on_call_tool(
         ctx: ServerRequestContext[Any],
         params: CallToolRequestParams,
     ) -> CallToolResult:
-        active_sessions.add(ctx.session)
+        _track_session(ctx.session)
+        ser = _get_serializer(ctx.session, default_serializer)
         args = dict(params.arguments or {})
         progress_token = _extract_progress_token(ctx.meta)
         total_units = (
@@ -207,7 +256,7 @@ def create_server(
             arguments=args,
             spec_by_name=spec_by_name,
             ipc_client=ipc_client,
-            serializer=serializer,
+            serializer=ser,
             current_rev=ipc_client.latest_rev,
             cfg=cfg,
         )
@@ -229,7 +278,7 @@ def create_server(
         ctx: ServerRequestContext[Any],
         _params: PaginatedRequestParams | None,
     ) -> ListResourcesResult:
-        active_sessions.add(ctx.session)
+        _track_session(ctx.session)
         resources: list[Resource] = [
             Resource(
                 uri=CTX_RESOURCE_URI,
@@ -245,7 +294,7 @@ def create_server(
         ctx: ServerRequestContext[Any],
         _params: PaginatedRequestParams | None,
     ) -> ListResourceTemplatesResult:
-        active_sessions.add(ctx.session)
+        _track_session(ctx.session)
         return ListResourceTemplatesResult(
             resource_templates=[
                 ResourceTemplate(
@@ -261,7 +310,7 @@ def create_server(
         ctx: ServerRequestContext[Any],
         params: ReadResourceRequestParams,
     ) -> ReadResourceResult:
-        active_sessions.add(ctx.session)
+        _track_session(ctx.session)
         uri_str = str(params.uri)
         if uri_str == CTX_RESOURCE_URI:
             if ipc_client.latest_ctx is None and not cfg.dry_run_validate:
@@ -283,7 +332,10 @@ def create_server(
                 ]
             )
 
-        content, mime = read_skill_resource(uri_str, skill_registry, cfg, ipc_client)
+        try:
+            content, mime = read_skill_resource(uri_str, skill_registry, cfg, ipc_client)
+        except KeyError as exc:
+            raise MCPError(code=-32002, message=str(exc)) from exc
         return ReadResourceResult(
             contents=[
                 TextResourceContents(
@@ -298,9 +350,12 @@ def create_server(
         ctx: ServerRequestContext[Any],
         params: SubscribeRequestParams,
     ) -> EmptyResult:
-        active_sessions.add(ctx.session)
-        if str(params.uri) == CTX_RESOURCE_URI:
-            subscribed_ctx_sessions.add(ctx.session)
+        _track_session(ctx.session)
+        if str(params.uri) == CTX_RESOURCE_URI and ctx.session is not None:
+            try:
+                subscribed_ctx_sessions.add(ctx.session)
+            except TypeError:
+                pass
         return EmptyResult()
 
     async def _on_unsubscribe_resource(

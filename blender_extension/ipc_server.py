@@ -76,6 +76,7 @@ class _ClientConn:
     read_buf: bytearray = field(default_factory=bytearray)
     write_buf: bytearray = field(default_factory=bytearray)
     closed: bool = False
+    close_after_write: bool = False
 
 
 @dataclass
@@ -115,11 +116,16 @@ class IPCServer:
 
         self._stop_event = threading.Event()
         self._io_thread: threading.Thread | None = None
+        self._timer_cb = self._pump_main_thread
         self._timer_registered = False
 
     @property
     def endpoint_info(self) -> dict[str, Any]:
         return dict(self._endpoint_info)
+
+    @property
+    def discovery_path(self) -> Path | None:
+        return self._pid_disc_path
 
     @property
     def active_client_count(self) -> int:
@@ -146,7 +152,7 @@ class IPCServer:
 
         if register_timer and hasattr(bpy.app, "timers"):
             bpy.app.timers.register(
-                self._pump_main_thread,
+                self._timer_cb,
                 first_interval=PUMP_IDLE_INTERVAL_S,
                 persistent=True,
             )
@@ -159,8 +165,8 @@ class IPCServer:
 
         if self._timer_registered and hasattr(bpy.app, "timers"):
             try:
-                if bpy.app.timers.is_registered(self._pump_main_thread):
-                    bpy.app.timers.unregister(self._pump_main_thread)
+                if bpy.app.timers.is_registered(self._timer_cb):
+                    bpy.app.timers.unregister(self._timer_cb)
             except Exception:
                 pass
             self._timer_registered = False
@@ -321,13 +327,22 @@ class IPCServer:
 
             for key, mask in events:
                 if key.data is None:
-                    self._accept_clients(sel)
+                    try:
+                        self._accept_clients(sel)
+                    except Exception:
+                        pass
                 else:
                     client: _ClientConn = key.data
                     if mask & selectors.EVENT_READ:
-                        self._read_client(sel, client)
+                        try:
+                            self._read_client(sel, client)
+                        except Exception:
+                            self._close_client(sel, client)
                     if not client.closed and (mask & selectors.EVENT_WRITE):
-                        self._write_client(sel, client)
+                        try:
+                            self._write_client(sel, client)
+                        except Exception:
+                            self._close_client(sel, client)
 
     def _accept_clients(self, sel: selectors.BaseSelector) -> None:
         assert self._listener is not None
@@ -340,9 +355,17 @@ class IPCServer:
                 break
             conn.setblocking(False)
             client = _ClientConn(sock=conn, authenticated=(self._auth_token is None))
+            try:
+                fd = conn.fileno()
+                sel.register(conn, selectors.EVENT_READ, data=client)
+            except (OSError, ValueError):
+                try:
+                    conn.close()
+                except OSError:
+                    pass
+                continue
             with self._clients_lock:
-                self._clients[conn.fileno()] = client
-            sel.register(conn, selectors.EVENT_READ, data=client)
+                self._clients[fd] = client
 
     def _read_client(self, sel: selectors.BaseSelector, client: _ClientConn) -> None:
         try:
@@ -401,28 +424,39 @@ class IPCServer:
                 and hmac.compare_digest(token, self._auth_token)
             ):
                 client.authenticated = True
-                self._queue_client_frame(
-                    sel,
-                    client,
-                    _encode_frame({"id": req_id, "ok": True, "rev": self._watcher.rev}),
-                )
-            else:
-                err_frame = _encode_frame(
-                    {
-                        "id": req_id,
-                        "ok": False,
-                        "rev": self._watcher.rev,
-                        "error": {
-                            "code": "ERR_SANDBOX_DENIED",
-                            "message": "Invalid or missing TCP bearer token.",
-                        },
-                    }
-                )
                 try:
-                    client.sock.sendall(err_frame)
-                except OSError:
-                    pass
-                self._close_client(sel, client)
+                    ok_frame = _encode_frame({"id": req_id, "ok": True, "rev": self._watcher.rev})
+                except Exception:
+                    ok_frame = _encode_frame({"id": None, "ok": True, "rev": self._watcher.rev})
+                self._queue_client_frame(sel, client, ok_frame)
+            else:
+                safe_id = req_id if isinstance(req_id, (str, int, type(None))) and len(str(req_id)) <= 256 else None
+                try:
+                    err_frame = _encode_frame(
+                        {
+                            "id": safe_id,
+                            "ok": False,
+                            "rev": self._watcher.rev,
+                            "error": {
+                                "code": "ERR_SANDBOX_DENIED",
+                                "message": "Invalid or missing TCP bearer token.",
+                            },
+                        }
+                    )
+                except Exception:
+                    err_frame = _encode_frame(
+                        {
+                            "id": None,
+                            "ok": False,
+                            "rev": self._watcher.rev,
+                            "error": {
+                                "code": "ERR_SANDBOX_DENIED",
+                                "message": "Invalid or missing TCP bearer token.",
+                            },
+                        }
+                    )
+                client.close_after_write = True
+                self._queue_client_frame(sel, client, err_frame)
             return
 
         self._req_queue.put(_QueuedRequest(client=client, envelope=msg))
@@ -459,6 +493,9 @@ class IPCServer:
 
     def _write_client(self, sel: selectors.BaseSelector, client: _ClientConn) -> None:
         if not client.write_buf:
+            if client.close_after_write:
+                self._close_client(sel, client)
+                return
             try:
                 sel.modify(client.sock, selectors.EVENT_READ, data=client)
             except (KeyError, ValueError, OSError):
@@ -477,6 +514,9 @@ class IPCServer:
             del client.write_buf[:sent]
 
         if not client.write_buf:
+            if client.close_after_write:
+                self._close_client(sel, client)
+                return
             try:
                 sel.modify(client.sock, selectors.EVENT_READ, data=client)
             except (KeyError, ValueError, OSError):
@@ -510,6 +550,12 @@ class IPCServer:
     # Blender Main-Thread Timer Pump
     # ------------------------------------------------------------------
 
+    def _safe_refresh(self, *, force_bump: bool = False) -> tuple[int, dict[str, Any]]:
+        try:
+            return self._watcher.refresh(notify=False, force_bump=force_bump)
+        except Exception:
+            return self._watcher.rev, {}
+
     def _pump_main_thread(self) -> float | None:
         if self._stop_event.is_set():
             return None
@@ -525,24 +571,54 @@ class IPCServer:
             if item.client.closed:
                 continue
 
-            resp = self._execute_on_main_thread(item.envelope)
+            try:
+                resp = self._execute_on_main_thread(item.envelope)
+            except Exception as exc:
+                resp = {
+                    "id": item.envelope.get("id"),
+                    "ok": False,
+                    "rev": self._watcher.rev,
+                    "error": {
+                        "code": "ERR_INTERNAL",
+                        "message": f"Pump execution error: {exc}",
+                    },
+                }
+
             try:
                 frame = _encode_frame(resp)
             except Exception as exc:
-                frame = _encode_frame(
-                    {
-                        "id": item.envelope.get("id"),
-                        "ok": False,
-                        "rev": self._watcher.rev,
-                        "error": {
-                            "code": "ERR_INTERNAL",
-                            "message": f"Failed to encode response: {exc}",
-                        },
-                    }
-                )
+                raw_id = item.envelope.get("id")
+                safe_id = raw_id if isinstance(raw_id, (str, int, type(None))) and len(str(raw_id)) <= 256 else None
+                try:
+                    frame = _encode_frame(
+                        {
+                            "id": safe_id,
+                            "ok": False,
+                            "rev": self._watcher.rev,
+                            "error": {
+                                "code": "ERR_INTERNAL",
+                                "message": f"Failed to encode response: {exc}",
+                            },
+                        }
+                    )
+                except Exception:
+                    frame = _encode_frame(
+                        {
+                            "id": None,
+                            "ok": False,
+                            "rev": self._watcher.rev,
+                            "error": {
+                                "code": "ERR_INTERNAL",
+                                "message": "Failed to encode response.",
+                            },
+                        }
+                    )
             self._out_queue.put((item.client, frame))
 
-        self._watcher.poll_if_due()
+        try:
+            self._watcher.poll_if_due()
+        except Exception:
+            pass
         return PUMP_BUSY_INTERVAL_S if not self._req_queue.empty() else PUMP_IDLE_INTERVAL_S
 
     def _execute_on_main_thread(self, envelope: dict[str, Any]) -> dict[str, Any]:
@@ -552,7 +628,7 @@ class IPCServer:
         op_args: dict[str, Any] = dict(raw_args) if isinstance(raw_args, dict) else {}
 
         if op == "ping":
-            rev, ctx = self._watcher.refresh(notify=False)
+            rev, ctx = self._safe_refresh()
             return {
                 "id": req_id,
                 "ok": True,
@@ -565,7 +641,7 @@ class IPCServer:
             }
 
         if not isinstance(op, str) or not op:
-            rev, ctx = self._watcher.refresh(notify=False)
+            rev, ctx = self._safe_refresh()
             return {
                 "id": req_id,
                 "ok": False,
@@ -575,31 +651,68 @@ class IPCServer:
             }
 
         # Refresh context before optimistic concurrency check
-        current_rev, current_ctx = self._watcher.refresh(notify=False)
+        current_rev, current_ctx = self._safe_refresh()
         expected_rev = envelope.get("expected_rev")
         if expected_rev is None:
             expected_rev = op_args.get("expected_rev")
 
-        if expected_rev is not None and int(expected_rev) != current_rev:
-            return {
-                "id": req_id,
-                "ok": False,
-                "rev": current_rev,
-                "error": {
-                    "code": "ERR_STALE_CONTEXT",
-                    "message": f"Expected context rev {expected_rev}, but current rev is {current_rev}.",
-                    "hint": "Inspect the attached ctx snapshot and retry with the updated expected_rev.",
-                },
-                "ctx": current_ctx,
-            }
+        if expected_rev is not None:
+            if isinstance(expected_rev, bool):
+                return {
+                    "id": req_id,
+                    "ok": False,
+                    "rev": current_rev,
+                    "error": {
+                        "code": "ERR_VALIDATION",
+                        "message": "expected_rev must be an integer.",
+                    },
+                    "ctx": current_ctx,
+                }
+            try:
+                parsed_expected_rev = int(expected_rev)
+            except (TypeError, ValueError):
+                return {
+                    "id": req_id,
+                    "ok": False,
+                    "rev": current_rev,
+                    "error": {
+                        "code": "ERR_VALIDATION",
+                        "message": f"Invalid expected_rev: {expected_rev!r}.",
+                    },
+                    "ctx": current_ctx,
+                }
+            if parsed_expected_rev != current_rev:
+                return {
+                    "id": req_id,
+                    "ok": False,
+                    "rev": current_rev,
+                    "error": {
+                        "code": "ERR_STALE_CONTEXT",
+                        "message": f"Expected context rev {parsed_expected_rev}, but current rev is {current_rev}.",
+                        "hint": "Inspect the attached ctx snapshot and retry with the updated expected_rev.",
+                    },
+                    "ctx": current_ctx,
+                }
 
         undo_label = envelope.get("undo_label") or op_args.get("undo_label")
         if op == "scene.batch" and undo_label:
             op_args["_undo_label"] = undo_label
         if op == "history.undo":
-            op_args.setdefault("_undo_guard", self._undo_guard)
+            _POLICY_RANK = {"any": 0, "agent_only": 1, "disabled": 2}
+            req_guard = op_args.get("_undo_guard")
+            srv_guard = self._undo_guard if self._undo_guard in _POLICY_RANK else "agent_only"
+            if isinstance(req_guard, str) and req_guard in _POLICY_RANK:
+                effective_guard = req_guard if _POLICY_RANK[req_guard] >= _POLICY_RANK[srv_guard] else srv_guard
+            else:
+                effective_guard = srv_guard
+            op_args["_undo_guard"] = effective_guard
 
         is_mutating = op not in READ_ONLY_OPS
+        if op == "history.undo" and op_args.get("action", "inspect_stack") == "inspect_stack":
+            is_mutating = False
+        elif op == "io.transfer" and op_args.get("direction") == "export":
+            is_mutating = False
+
         committed_undo: str | None = None
 
         try:
@@ -614,7 +727,7 @@ class IPCServer:
                     raw_lbl = str(undo_label or "Batch").strip()
                     committed_undo = raw_lbl if raw_lbl.startswith("Agent: ") else f"Agent: {raw_lbl}"
 
-            rev, ctx = self._watcher.refresh(notify=False, force_bump=is_mutating)
+            rev, ctx = self._safe_refresh(force_bump=is_mutating)
             return {
                 "id": req_id,
                 "ok": True,
@@ -625,7 +738,7 @@ class IPCServer:
             }
 
         except HandlerError as exc:
-            rev, ctx = self._watcher.refresh(notify=False)
+            rev, ctx = self._safe_refresh()
             return {
                 "id": req_id,
                 "ok": False,
@@ -643,7 +756,7 @@ class IPCServer:
         except Exception as exc:
             tb_tail = traceback.format_exc().splitlines()[-6:]
             print(f"[blender-mcp] unhandled exception in '{op}': {exc}", file=sys.stderr)
-            rev, ctx = self._watcher.refresh(notify=False)
+            rev, ctx = self._safe_refresh()
             return {
                 "id": req_id,
                 "ok": False,

@@ -90,10 +90,15 @@ def _resolve_sandboxed_path(raw_path: str, fmt: str, direction: str, roots: list
         if not resolved.exists() or not resolved.is_file():
             raise HandlerError("ERR_NOT_FOUND", f"Import file not found: '{resolved.name}'.")
     else:
+        if resolved.exists() and resolved.is_dir():
+            raise HandlerError("ERR_VALIDATION", f"Destination path '{resolved.name}' is a directory.")
         parent = resolved.parent
-        parent.mkdir(parents=True, exist_ok=True)
-        # Re-verify real parent path after creation against symlink tricks
-        real_parent = parent.resolve(strict=True)
+        try:
+            parent.mkdir(parents=True, exist_ok=True)
+            # Re-verify real parent path after creation against symlink tricks
+            real_parent = parent.resolve(strict=True)
+        except (FileExistsError, IsADirectoryError, OSError) as exc:
+            raise HandlerError("ERR_VALIDATION", f"Invalid destination path '{resolved.name}': {exc}") from exc
         if not any(real_parent.is_relative_to(r) for r in roots):
             raise HandlerError("ERR_SANDBOX_DENIED", "Resolved destination directory escapes workspace_roots.")
 
@@ -113,18 +118,27 @@ def _isolated_selection(target_names: list[str] | None) -> Iterator[list[str]]:
     prev_selected = [o for o in vl.objects if o.select_get()]
 
     try:
-        for o in prev_selected:
-            o.select_set(False)
-        for o in objs:
-            o.select_set(True)
-        vl.objects.active = objs[0] if objs else None
+        try:
+            for o in prev_selected:
+                o.select_set(False)
+            for o in objs:
+                o.select_set(True)
+            vl.objects.active = objs[0] if objs else None
+        except RuntimeError as exc:
+            raise HandlerError("ERR_VALIDATION", f"Cannot select export target(s): {exc}") from exc
         yield [o.name for o in objs]
     finally:
         for o in vl.objects:
-            o.select_set(False)
+            try:
+                o.select_set(False)
+            except RuntimeError:
+                pass
         for o in prev_selected:
             if o.name in bpy.data.objects:
-                o.select_set(True)
+                try:
+                    o.select_set(True)
+                except RuntimeError:
+                    pass
         if prev_active is not None and prev_active.name in bpy.data.objects:
             vl.objects.active = prev_active
 
@@ -209,6 +223,7 @@ def _import_kwargs(fmt: str, filepath: str, *, up_axis: str, scale: float) -> di
         return {
             "filepath": filepath,
             "global_scale": scale,
+            "use_manual_orientation": True,
             "axis_up": up_axis,
             "axis_forward": "-Z" if up_axis == "Y" else "-Y",
         }
@@ -270,6 +285,11 @@ def handle_io_transfer(args: dict[str, Any]) -> dict[str, Any]:
 
     if direction == "save_blend" and fmt != "blend":
         raise HandlerError("ERR_VALIDATION", "direction='save_blend' requires format='blend'.")
+    if targets is not None and len(targets) == 0:
+        raise HandlerError(
+            "ERR_VALIDATION",
+            "targets cannot be an empty list; omit or pass null to target the entire scene.",
+        )
 
     roots = _load_workspace_roots(args)
     resolved = _resolve_sandboxed_path(raw_path, fmt, direction, roots)

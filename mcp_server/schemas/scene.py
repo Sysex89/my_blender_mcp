@@ -1,7 +1,7 @@
 from __future__ import annotations
 
 from typing import Annotated, Literal, Union
-from pydantic import Field
+from pydantic import Field, StringConstraints
 from .common import (
     ColorRGB, FiniteFloat, MutatingArgs, NameOrRef, NonNegativeFloat,
     PositiveFloat, StrictModel, Vec2, Vec3,
@@ -23,7 +23,7 @@ class SceneInspectArgs(StrictModel):
         "animation_detail",
         "blend_audit",
     ] = "scene_tree"
-    target: NameOrRef | None = Field(
+    target: Annotated[str, StringConstraints(min_length=1, max_length=512, strip_whitespace=True)] | None = Field(
         default=None,
         description="Required for object_detail, node_graph, armature_detail, or animation_detail; optional blend path for blend_audit.",
     )
@@ -97,7 +97,7 @@ class AssignMaterialAction(StrictModel):
     action: Literal["assign_material"] = "assign_material"
     targets: list[NameOrRef] = Field(min_length=1, max_length=64)
     material: NameOrRef
-    slot_index: int | None = Field(default=None, ge=0)
+    slot_index: int | None = Field(default=None, ge=0, le=64)
 
 
 class SetVisibilityAction(StrictModel):
@@ -211,6 +211,11 @@ class HistoryUndoArgs(StrictModel):
     allow_user_steps: bool = Field(
         default=False,
         description="Blocked unless server policy permits undoing non-agent entries.",
+    )
+    expected_rev: int | None = Field(
+        default=None,
+        ge=0,
+        description="Optimistic concurrency check against active_context.rev.",
     )
 
 
