@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import argparse
+import importlib.util
 import os
 import secrets
 import shlex
@@ -24,6 +25,15 @@ DEFAULT_AGENT_CMD = "agy acp --stdio"
 # Per-user install locations searched when the agent is not on PATH. A sandboxed
 # launcher (flatpak Blender runs the sidecar with PATH=/app/bin:/usr/bin) hides them.
 USER_BIN_DIRS = (".local/bin", "bin", ".nix-profile/bin")
+
+
+def _require_websocket_library() -> None:
+    """Exits unless uvicorn can serve /ws; without a library it serves the page but rejects every upgrade."""
+    if importlib.util.find_spec("websockets") is None and importlib.util.find_spec("wsproto") is None:
+        raise SystemExit(
+            "Error: no WebSocket library installed, so the sidecar page cannot connect. "
+            "Run `uv pip install -e .` (or `pip install websockets`) in the blender-mcp virtualenv."
+        )
 
 
 def _resolve_agent_cmd(agent_cmd: list[str], *, path: str | None = None, home: Path | None = None) -> list[str]:
@@ -132,6 +142,7 @@ def main(argv: list[str] | None = None) -> int:
     if not agent_cmd:
         raise SystemExit("Error: --agent-cmd must not be empty.")
     agent_cmd = _resolve_agent_cmd(agent_cmd)
+    _require_websocket_library()
 
     cfg_overrides: dict[str, object] = {}
     if args.ipc_endpoint is not None:

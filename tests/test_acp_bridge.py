@@ -370,3 +370,25 @@ def test_cli_missing_agent_exits_with_actionable_message(tmp_path: Path):
     assert "'agy'" in msg
     assert "/app/bin:/usr/bin" in msg
     assert "BLENDER_MCP_ACP_AGENT_CMD" in msg
+
+
+def test_cli_exits_when_no_websocket_library_is_installed(monkeypatch: pytest.MonkeyPatch):
+    """Without websockets/wsproto uvicorn serves the page but rejects every /ws upgrade,
+    so the UI sat on "Disconnected — retrying" with nothing in Blender."""
+    import importlib.util
+
+    from acp_bridge import cli
+
+    real_find_spec = importlib.util.find_spec
+    monkeypatch.setattr(
+        cli.importlib.util,
+        "find_spec",
+        lambda name, *a: None if name in ("websockets", "wsproto") else real_find_spec(name, *a),
+    )
+    with pytest.raises(SystemExit) as exc:
+        cli._require_websocket_library()
+    assert "websockets" in str(exc.value)
+    assert "pip install" in str(exc.value)
+
+    monkeypatch.setattr(cli.importlib.util, "find_spec", real_find_spec)
+    cli._require_websocket_library()
