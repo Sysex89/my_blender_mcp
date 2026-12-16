@@ -319,3 +319,77 @@ def test_ipc_server_tcp_auth_ping_dispatch_and_rollback(monkeypatch, tmp_path: P
         pumper.join(timeout=2.0)
         server.stop()
         watcher.unregister()
+
+
+def test_undo_and_redo_never_run_with_scene_or_view_layer_pinned(monkeypatch):
+    """Memfile undo/redo rebuilds Scene and ViewLayer data; a temp_override that pins them
+    leaves dangling pointers and segfaults real Blender (exit 139) on rollback and history.undo."""
+    from contextlib import contextmanager
+
+    from tests.test_async_ipc_and_handlers import _setup_mock_blender_modules
+
+    _setup_mock_blender_modules(monkeypatch)
+    import bpy
+
+    from blender_extension.transaction import (
+        AgentUndoTransaction,
+        handle_history_undo,
+        reset_agent_undo_ledger,
+        set_undo_guard,
+    )
+
+    region = types.SimpleNamespace(type="WINDOW")
+    area = types.SimpleNamespace(type="VIEW_3D", regions=[region])
+    win = types.SimpleNamespace(
+        screen=types.SimpleNamespace(areas=[area]),
+        scene=bpy.context.scene,
+        view_layer=types.SimpleNamespace(name="ViewLayer"),
+    )
+    bpy.context.window = None  # as in app timers and headless runs
+    bpy.context.window_manager = types.SimpleNamespace(windows=[win])
+
+    active: list[dict[str, Any]] = []
+
+    @contextmanager
+    def _temp_override(**kwargs: Any):
+        active.append(kwargs)
+        try:
+            yield
+        finally:
+            active.pop()
+
+    bpy.context.temp_override = _temp_override
+
+    pinned_at_call: list[tuple[str, set[str]]] = []
+
+    def _record(name: str):
+        def _op(*_a: Any, **_kw: Any) -> set[str]:
+            keys = set().union(*(o.keys() for o in active)) if active else set()
+            pinned_at_call.append((name, keys))
+            return {"FINISHED"}
+
+        return staticmethod(_op)
+
+    monkeypatch.setattr(type(bpy.ops.ed), "undo", _record("undo"))
+    monkeypatch.setattr(type(bpy.ops.ed), "redo", _record("redo"))
+
+    reset_agent_undo_ledger()
+    set_undo_guard("agent_only")
+
+    # Rollback path (scene.batch failure)
+    try:
+        with AgentUndoTransaction("Failing", rollback_on_error=True):
+            raise RuntimeError("boom")
+    except RuntimeError:
+        pass
+
+    # history.undo / history.redo paths
+    with AgentUndoTransaction("Step"):
+        pass
+    handle_history_undo({"action": "undo", "steps": 1})
+    handle_history_undo({"action": "redo", "steps": 1})
+
+    assert [name for name, _ in pinned_at_call] == ["undo", "undo", "redo"]
+    for name, keys in pinned_at_call:
+        assert not keys & {"scene", "view_layer"}, f"ed.{name} ran with {sorted(keys)} pinned"
+        assert "window" in keys, f"ed.{name} ran without a window in context"

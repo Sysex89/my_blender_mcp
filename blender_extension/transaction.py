@@ -31,8 +31,11 @@ def reset_agent_undo_ledger() -> None:
 
 
 @contextmanager
-def window_override(*, area_type: str = "VIEW_3D", **extra: Any) -> Iterator[None]:
-    """Provides a safe bpy.context.temp_override for operators in both GUI and headless runs."""
+def window_override(*, area_type: str = "VIEW_3D", pin_scene: bool = True, **extra: Any) -> Iterator[None]:
+    """Provides a safe bpy.context.temp_override for operators in both GUI and headless runs.
+
+    pin_scene=False leaves scene and view_layer to resolve from the window; see undo_context().
+    """
     wm = getattr(bpy.context, "window_manager", None)
     win = getattr(bpy.context, "window", None)
     if win is None and wm is not None and len(wm.windows) > 0:
@@ -62,11 +65,11 @@ def window_override(*, area_type: str = "VIEW_3D", **extra: Any) -> Iterator[Non
                     chosen_region = chosen_area.regions[0]
                 if chosen_region is not None:
                     override["region"] = chosen_region
-        if getattr(win, "scene", None) is not None:
+        if pin_scene and getattr(win, "scene", None) is not None:
             override["scene"] = win.scene
-        if getattr(win, "view_layer", None) is not None:
+        if pin_scene and getattr(win, "view_layer", None) is not None:
             override["view_layer"] = win.view_layer
-    else:
+    elif pin_scene:
         if getattr(bpy.context, "scene", None) is not None:
             override["scene"] = bpy.context.scene
         if getattr(bpy.context, "view_layer", None) is not None:
@@ -81,6 +84,15 @@ def window_override(*, area_type: str = "VIEW_3D", **extra: Any) -> Iterator[Non
             yield
     else:
         yield
+
+
+def undo_context() -> Any:
+    """Context for bpy.ops.ed.undo/redo.
+
+    Memfile undo and redo rebuild the Scene and ViewLayer data. A temp_override that pins
+    them keeps pointers to the freed data and Blender segfaults inside the operator.
+    """
+    return window_override(pin_scene=False)
 
 
 class AgentUndoTransaction:
@@ -130,7 +142,7 @@ class AgentUndoTransaction:
 
         if self.rollback_on_error:
             try:
-                with window_override():
+                with undo_context():
                     if getattr(bpy.context, "mode", "OBJECT") != "OBJECT":
                         try:
                             bpy.ops.object.mode_set("EXEC_DEFAULT", False, mode="OBJECT")
@@ -212,7 +224,7 @@ def handle_history_undo(args: dict[str, Any]) -> dict[str, Any]:
 
         undone: list[str] = []
         applied = 0
-        with window_override():
+        with undo_context():
             _normalize_to_object_mode()
             for _ in range(steps):
                 if hasattr(bpy.ops.ed.undo, "poll") and not bpy.ops.ed.undo.poll():
@@ -253,7 +265,7 @@ def handle_history_undo(args: dict[str, Any]) -> dict[str, Any]:
 
         redone: list[str] = []
         applied = 0
-        with window_override():
+        with undo_context():
             _normalize_to_object_mode()
             for _ in range(steps):
                 if hasattr(bpy.ops.ed.redo, "poll") and not bpy.ops.ed.redo.poll():
