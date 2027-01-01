@@ -1,5 +1,7 @@
 # Blender MCP
 
+This is a personal experiment in giving an agent typed tools for Blender. Expect rough edges.
+
 A two-part Model Context Protocol (MCP) integration for **Blender 4.2+ / 5.x**:
 
 1. **`mcp_server/`** — Async MCP server with Pydantic v2 schemas, Draft-07 schema flattening, compact response serialization, skill playbooks, and framed IPC client (with automatic headless Blender spawning).
@@ -52,3 +54,7 @@ You can also open it directly from Blender's 3D Viewport N-panel (`MCP` tab → 
 ```bash
 pytest -v
 ```
+
+## License
+
+GPL-3.0-or-later, see [LICENSE](LICENSE).
